@@ -1231,7 +1231,9 @@ dependencies = [
 name = "schorl"
 version = "0.1.0"
 dependencies = [
+ "memmap2",
  "openxr",
+ "rustix 1.1.5",
  "schorl-compositor",
  "schorl-core",
  "schorl-input",
@@ -1242,6 +1244,7 @@ dependencies = [
  "schorl-xr",
  "wayland-client",
  "wayland-protocols",
+ "wayland-protocols-wlr",
  "winit",
 ]
 

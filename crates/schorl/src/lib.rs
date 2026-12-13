@@ -58,6 +58,7 @@ pub mod launcher;
 pub mod native_atlas;
 pub mod native_encoder;
 pub mod native_input;
+pub mod native_mirror;
 pub mod native_protocol;
 pub mod pixels;
 pub mod probe;

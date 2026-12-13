@@ -14,16 +14,21 @@
 //! schorl-native [--bind 127.0.0.1:27189] [--shader shaders/default_world.frag]
 //!               [--encoder auto|x264|vaapi] [--qp 16] [--atlas 3840x2160]
 //!               [--window-size 1600x1000] [--exec 'foot'] [-- cmd args...]
+//!   --mirror-output <HDMI-A-1|auto>  (headless pure-black Hyprland mirror)
+//!   --panel-width 2.35 --panel-distance 1.45 [--max-size WxH]
+//!   --ctl recenter | output <NAME> | size <W> [DIST] | max-size <WxH|native> | status
 //! ```
 
 use std::collections::HashMap;
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitCode};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -33,6 +38,7 @@ use schorl::native_encoder::{
     DEFAULT_QUALITY_QP, EncoderBackend, NativeH264Encoder, is_touchdeck_vcn_active,
 };
 use schorl::native_input::{NativeHostInput, NativeHostInputEvent};
+use schorl::native_mirror::MirrorOutputCapture;
 use schorl::native_protocol::{
     BTN_GRIP, BTN_PRIMARY, BTN_SECONDARY, BTN_TRIGGER, CURSOR_FLAG_ACTIVE, CURSOR_FLAG_PRESSED,
     ClientMessage, ControllerStatePacket, DEFAULT_PORT, HeadPosePacket, SceneWindowEntry,
@@ -52,10 +58,22 @@ use schorl_panel::math::{Pose, Quat, Vec3};
 use schorl_panel::panel::PanelPose;
 
 const DEFAULT_SHADER_SRC: &str = include_str!("../../../../shaders/default_world.frag");
+const PURE_BLACK_SHADER_SRC: &str = include_str!("../../../../shaders/pure_black_desktop.frag");
 const DEFAULT_ARC_RADIUS_M: f32 = 1.45;
 const DEFAULT_EYE_HEIGHT_M: f32 = 1.32;
 const DEFAULT_WINDOW_HEIGHT_M: f32 = 0.78;
+const DEFAULT_MIRROR_WIDTH_M: f32 = 2.35;
+const DEFAULT_MIRROR_DISTANCE_M: f32 = 1.45;
 const WINDOW_ARC_GAP_M: f32 = 0.12;
+
+fn default_ctl_sock_path() -> PathBuf {
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR")
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir).join("schorl-native.ctl");
+    }
+    PathBuf::from("/tmp/schorl-native.ctl")
+}
 
 #[derive(Debug)]
 struct Config {
@@ -69,6 +87,12 @@ struct Config {
     window_size: (i32, i32),
     enable_host_input: bool,
     exec_cmds: Vec<Vec<String>>,
+    mirror_output: Option<String>,
+    panel_width_m: f32,
+    panel_distance_m: f32,
+    max_size: Option<(u32, u32)>,
+    ctl_sock: PathBuf,
+    ctl_cmd: Option<String>,
 }
 
 impl Default for Config {
@@ -84,8 +108,26 @@ impl Default for Config {
             window_size: (1600, 1000),
             enable_host_input: true,
             exec_cmds: Vec::new(),
+            mirror_output: None,
+            panel_width_m: DEFAULT_MIRROR_WIDTH_M,
+            panel_distance_m: DEFAULT_MIRROR_DISTANCE_M,
+            max_size: None,
+            ctl_sock: default_ctl_sock_path(),
+            ctl_cmd: None,
         }
     }
+}
+
+fn parse_wxh(val: &str, flag: &str) -> Result<(u32, u32), String> {
+    let (w, h) = val
+        .split_once('x')
+        .ok_or_else(|| format!("{flag} must be WxH, e.g. 3840x2160"))?;
+    let ww: u32 = w.parse().map_err(|_| format!("invalid width for {flag}"))?;
+    let hh: u32 = h.parse().map_err(|_| format!("invalid height for {flag}"))?;
+    if ww < 16 || hh < 16 {
+        return Err(format!("{flag} dimensions too small"));
+    }
+    Ok((ww, hh))
 }
 
 fn parse_args() -> Result<Config, String> {
@@ -126,20 +168,58 @@ fn parse_args() -> Result<Config, String> {
             }
             "--atlas" => {
                 let val = args.next().ok_or("--atlas requires WxH")?;
-                let (w, h) = val
-                    .split_once('x')
-                    .ok_or("--atlas must be WxH, e.g. 3840x2160")?;
-                cfg.atlas_w = w.parse().map_err(|_| "invalid atlas width")?;
-                cfg.atlas_h = h.parse().map_err(|_| "invalid atlas height")?;
+                let (w, h) = parse_wxh(&val, "--atlas")?;
+                cfg.atlas_w = w;
+                cfg.atlas_h = h;
             }
             "--window-size" => {
                 let val = args.next().ok_or("--window-size requires WxH")?;
-                let (w, h) = val
-                    .split_once('x')
-                    .ok_or("--window-size must be WxH, e.g. 1600x1000")?;
-                let ww: i32 = w.parse().map_err(|_| "invalid window width")?;
-                let hh: i32 = h.parse().map_err(|_| "invalid window height")?;
-                cfg.window_size = (ww, hh);
+                let (w, h) = parse_wxh(&val, "--window-size")?;
+                cfg.window_size = (w as i32, h as i32);
+            }
+            "--mirror-output" => {
+                cfg.mirror_output = Some(
+                    args.next()
+                        .ok_or("--mirror-output requires an output name (e.g. HDMI-A-1 or auto)")?,
+                );
+            }
+            "--panel-width" => {
+                let val = args.next().ok_or("--panel-width requires meters (e.g. 2.35)")?;
+                cfg.panel_width_m = val
+                    .parse::<f32>()
+                    .map_err(|_| "invalid --panel-width value")?
+                    .clamp(0.60, 4.50);
+            }
+            "--panel-distance" => {
+                let val = args
+                    .next()
+                    .ok_or("--panel-distance requires meters (e.g. 1.45)")?;
+                cfg.panel_distance_m = val
+                    .parse::<f32>()
+                    .map_err(|_| "invalid --panel-distance value")?
+                    .clamp(0.55, 5.00);
+            }
+            "--max-size" => {
+                let val = args.next().ok_or("--max-size requires WxH or native")?;
+                if val.eq_ignore_ascii_case("native") {
+                    cfg.max_size = None;
+                } else {
+                    cfg.max_size = Some(parse_wxh(&val, "--max-size")?);
+                }
+            }
+            "--ctl-sock" => {
+                cfg.ctl_sock = PathBuf::from(args.next().ok_or("--ctl-sock requires a path")?);
+            }
+            "--ctl" => {
+                let rest: Vec<String> = args.collect();
+                if rest.is_empty() {
+                    return Err(
+                        "--ctl requires a command: recenter | output <NAME|auto> | size <W> [DIST] | max-size <WxH|native> | status"
+                            .to_owned(),
+                    );
+                }
+                cfg.ctl_cmd = Some(rest.join(" "));
+                break;
             }
             "--no-host-input" => {
                 cfg.enable_host_input = false;
@@ -161,8 +241,10 @@ fn parse_args() -> Result<Config, String> {
             "-h" | "--help" => {
                 return Err(
                     "Usage: schorl-native [--bind 0.0.0.0:27189] [--shader world.frag] \
-                     [--encoder auto|x264|vaapi] [--qp 16] [--atlas 3840x2160] \
-                     [--window-size 1600x1000] [--exec 'foot'] [-- cmd args...]"
+                     [--encoder auto|x264|vaapi] [--qp 16] [--mirror-output HDMI-A-1|auto] \
+                     [--panel-width 2.35] [--panel-distance 1.45] [--max-size WxH|native] \
+                     [--ctl-sock PATH] [--ctl recenter|output|size|max-size|status] \
+                     [--atlas 3840x2160] [--window-size 1600x1000] [--exec 'foot'] [-- cmd args...]"
                         .to_owned(),
                 );
             }
@@ -370,7 +452,7 @@ fn resolve_launcher_argv() -> Vec<String> {
     vec!["schorl-launcher".to_owned()]
 }
 
-fn load_shader_text(path: Option<&PathBuf>) -> (String, Option<SystemTime>) {
+fn load_shader_text(path: Option<&PathBuf>, fallback: &str) -> (String, Option<SystemTime>) {
     if let Some(p) = path {
         match fs::read_to_string(p) {
             Ok(text) => {
@@ -385,7 +467,7 @@ fn load_shader_text(path: Option<&PathBuf>) -> (String, Option<SystemTime>) {
             }
         }
     }
-    (DEFAULT_SHADER_SRC.to_owned(), None)
+    (fallback.to_owned(), None)
 }
 
 /// Ray-plane intersection in window local space. Returns `(hit_t, local_u, local_v)`
@@ -468,11 +550,787 @@ fn main() -> ExitCode {
         }
     };
 
-    if let Err(e) = run(cfg) {
+    if let Some(cmd) = cfg.ctl_cmd.as_deref() {
+        return match send_ctl_command(&cfg.ctl_sock, cmd) {
+            Ok(reply) => {
+                print!("{reply}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("[schorl-native] ctl failed ({}): {e}", cfg.ctl_sock.display());
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let result = if cfg.mirror_output.is_some() {
+        run_mirror_mode(cfg)
+    } else {
+        run(cfg)
+    };
+    if let Err(e) = result {
         eprintln!("[schorl-native] fatal: {e}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+fn send_ctl_command(sock_path: &PathBuf, cmd: &str) -> io::Result<String> {
+    let mut stream = UnixStream::connect(sock_path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    writeln!(stream, "{cmd}")?;
+    stream.flush()?;
+    let mut reader = BufReader::new(stream);
+    let mut reply = String::new();
+    let _ = reader.read_line(&mut reply)?;
+    Ok(reply)
+}
+
+#[derive(Debug, Default)]
+struct MirrorSharedFrame {
+    generation: u64,
+    width: u32,
+    height: u32,
+    yuv420p: Vec<u8>,
+    last_capture_ms: f32,
+    last_convert_ms: f32,
+    output_name: String,
+    backend: String,
+    capture_count: u64,
+}
+
+struct MirrorCaptureWorker {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MirrorCaptureWorker {
+    fn spawn(
+        requested_output: String,
+        max_size: Option<(u32, u32)>,
+        shared: Arc<Mutex<MirrorSharedFrame>>,
+        active: Arc<AtomicBool>,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match MirrorOutputCapture::connect(&requested_output, max_size, true) {
+                    Ok(mut cap) => {
+                        let out_name = cap.output_name().to_owned();
+                        let backend_name = cap.backend_kind().as_str().to_owned();
+                        eprintln!(
+                            "[schorl-native] mirror capture connected: output={out_name} backend={backend_name} cursor=baked max_size={max_size:?}"
+                        );
+                        if let Ok(mut g) = shared.lock() {
+                            g.output_name = out_name.clone();
+                            g.backend = backend_name.clone();
+                        }
+                        let mut got_initial = false;
+                        while !stop_bg.load(Ordering::Relaxed) {
+                            if got_initial && !active.load(Ordering::Relaxed) {
+                                thread::sleep(Duration::from_millis(30));
+                                continue;
+                            }
+                            match cap.capture_next(Duration::from_millis(40)) {
+                                Ok(Some(info)) => {
+                                    got_initial = true;
+                                    if let Ok(mut g) = shared.lock() {
+                                        g.width = info.width;
+                                        g.height = info.height;
+                                        let src = cap.yuv420p();
+                                        if g.yuv420p.len() != src.len() {
+                                            g.yuv420p.resize(src.len(), 0);
+                                        }
+                                        g.yuv420p.copy_from_slice(src);
+                                        g.last_capture_ms = info.capture_ms;
+                                        g.last_convert_ms = info.convert_ms;
+                                        g.generation = g.generation.wrapping_add(1);
+                                        g.capture_count = g.capture_count.wrapping_add(1);
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    eprintln!(
+                                        "[schorl-native] mirror capture interrupted ({e}); reconnecting..."
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[schorl-native] mirror capture connect '{requested_output}' failed ({e}); retrying in 500ms"
+                        );
+                        for _ in 0..10 {
+                            if stop_bg.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn shutdown(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for MirrorCaptureWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn mirror_panel_pose(anchor: HeadAnchor, distance_m: f32) -> (Vec3, Quat) {
+    let yaw = anchor.forward_yaw;
+    let pos = Vec3::new(
+        anchor.pos.x + distance_m * yaw.sin(),
+        anchor.pos.y.clamp(0.40, 2.40),
+        anchor.pos.z - distance_m * yaw.cos(),
+    );
+    let quat = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), -yaw);
+    (pos, quat)
+}
+
+fn mirror_panel_size(width_m: f32, pixel_w: u32, pixel_h: u32) -> [f32; 2] {
+    let aspect = (pixel_w as f32 / pixel_h.max(1) as f32).clamp(0.4, 4.0);
+    [width_m, width_m / aspect]
+}
+
+fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
+    let mut target_output = cfg
+        .mirror_output
+        .clone()
+        .unwrap_or_else(|| "auto".to_owned());
+    let mut target_max_size = cfg.max_size;
+    let shared = Arc::new(Mutex::new(MirrorSharedFrame::default()));
+    let capture_active = Arc::new(AtomicBool::new(false));
+    let mut worker = MirrorCaptureWorker::spawn(
+        target_output.clone(),
+        target_max_size,
+        Arc::clone(&shared),
+        Arc::clone(&capture_active),
+    );
+
+    // Wait briefly for first frame so encoder starts at exact native output resolution.
+    let wait_start = Instant::now();
+    let (mut enc_w, mut enc_h) = (cfg.atlas_w & !1, cfg.atlas_h & !1);
+    while wait_start.elapsed() < Duration::from_secs(3) {
+        if let Ok(g) = shared.lock()
+            && g.generation > 0
+            && g.width >= 16
+            && g.height >= 16
+        {
+            enc_w = g.width;
+            enc_h = g.height;
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    let listener = TcpListener::bind(&cfg.bind)?;
+    listener.set_nonblocking(true)?;
+    eprintln!(
+        "[schorl-native] MIRROR MODE listening on tcp://{} (pure-black Hyprland desktop, zero dummy window)",
+        listener.local_addr()?
+    );
+
+    let _ = fs::remove_file(&cfg.ctl_sock);
+    let ctl_listener = match UnixListener::bind(&cfg.ctl_sock) {
+        Ok(u) => {
+            let _ = u.set_nonblocking(true);
+            eprintln!("[schorl-native] control socket: {}", cfg.ctl_sock.display());
+            Some(u)
+        }
+        Err(e) => {
+            eprintln!(
+                "[schorl-native] control socket bind failed ({}): {e}",
+                cfg.ctl_sock.display()
+            );
+            None
+        }
+    };
+
+    let mut encoder = start_encoder(&cfg, enc_w, enc_h)?;
+    eprintln!(
+        "[schorl-native] H.264 BT.709 mirror encoder ready: {} ({}x{}, qp={})",
+        encoder.backend().as_str(),
+        enc_w,
+        enc_h,
+        encoder.qp()
+    );
+
+    let (mut shader_src, mut shader_mtime) =
+        load_shader_text(cfg.shader_path.as_ref(), PURE_BLACK_SHADER_SRC);
+    let mut shader_id: u32 = 1;
+    let mut last_shader_check = Instant::now();
+
+    let mut head_anchor = HeadAnchor::default();
+    let mut has_head_pose = false;
+    let mut initial_head_centered = false;
+    let mut last_head_pose_at: Option<Instant> = None;
+    let mut last_centered_anchor: Option<HeadAnchor> = None;
+    let mut settle_recenter_at: Option<Instant> = None;
+    let mut settle_recenter_count: u8 = 0;
+
+    let mut panel_width_m = cfg.panel_width_m;
+    let mut panel_distance_m = cfg.panel_distance_m;
+    let (mut panel_pos, mut panel_quat) = mirror_panel_pose(head_anchor, panel_distance_m);
+    let mut panel_size_m = mirror_panel_size(panel_width_m, enc_w, enc_h);
+    let mut grab: Option<(u8, f32, Vec3)> = None;
+    let mut prev_buttons: [u8; 2] = [0; 2];
+
+    let mut client: Option<ConnectedClient> = None;
+    let mut frame_seq: u32 = 0;
+    let mut seen_gen: u64 = 0;
+    let mut frame_available = false;
+    let mut frame_dirty = false;
+    let mut layout_dirty = true;
+    let mut needs_keyframe = false;
+    let mut needs_tail_flush = false;
+    let mut local_yuv: Vec<u8> = Vec::new();
+    let started = Instant::now();
+    let mut last_encode = Instant::now() - Duration::from_secs(1);
+
+    // Rolling host capture/encode telemetry (1s window)
+    let mut stat_window_start = Instant::now();
+    let mut stat_enc_frames: u32 = 0;
+    let mut stat_cap_start_count: u64 = 0;
+    let mut latest_enc_fps: f32 = 0.0;
+    let mut latest_cap_fps: f32 = 0.0;
+    let mut latest_disp_fps: f32 = 0.0;
+    let mut latest_dec_fps: f32 = 0.0;
+    let mut latest_gpu_ms: f32 = 0.0;
+
+    loop {
+        // 1. Control socket commands (recenter / output / size / max-size / status)
+        if let Some(ctl) = ctl_listener.as_ref() {
+            while let Ok((mut conn, _)) = ctl.accept() {
+                let _ = conn.set_read_timeout(Some(Duration::from_millis(200)));
+                let mut line = String::new();
+                let mut reader = BufReader::new(conn.try_clone()?);
+                if reader.read_line(&mut line).is_ok() {
+                    let parts: Vec<&str> = line.split_whitespace().collect();
+                    let reply = match parts.as_slice() {
+                        ["recenter"] => {
+                            grab = None;
+                            settle_recenter_at = None;
+                            let (p, q) = mirror_panel_pose(head_anchor, panel_distance_m);
+                            panel_pos = p;
+                            panel_quat = q;
+                            last_centered_anchor = Some(head_anchor);
+                            layout_dirty = true;
+                            eprintln!(
+                                "[schorl-native] ctl recentered mirror panel (pos=({:.2},{:.2},{:.2}), yaw={:.0} deg)",
+                                head_anchor.pos.x,
+                                head_anchor.pos.y,
+                                head_anchor.pos.z,
+                                head_anchor.forward_yaw.to_degrees()
+                            );
+                            format!(
+                                "ok recentered width={panel_width_m:.2}m dist={panel_distance_m:.2}m\n"
+                            )
+                        }
+                        ["output", name] => {
+                            target_output = (*name).to_owned();
+                            worker.shutdown();
+                            worker = MirrorCaptureWorker::spawn(
+                                target_output.clone(),
+                                target_max_size,
+                                Arc::clone(&shared),
+                                Arc::clone(&capture_active),
+                            );
+                            needs_keyframe = true;
+                            frame_dirty = true;
+                            format!("ok switching mirror output to {target_output}\n")
+                        }
+                        ["size", w_str] => match w_str.parse::<f32>() {
+                            Ok(w) => {
+                                panel_width_m = w.clamp(0.60, 4.50);
+                                panel_size_m = mirror_panel_size(panel_width_m, enc_w, enc_h);
+                                layout_dirty = true;
+                                format!("ok size={:.2}x{:.2}m\n", panel_size_m[0], panel_size_m[1])
+                            }
+                            Err(_) => "err invalid width\n".to_owned(),
+                        },
+                        ["size", w_str, d_str] => match (w_str.parse::<f32>(), d_str.parse::<f32>())
+                        {
+                            (Ok(w), Ok(d)) => {
+                                panel_width_m = w.clamp(0.60, 4.50);
+                                panel_distance_m = d.clamp(0.55, 5.00);
+                                panel_size_m = mirror_panel_size(panel_width_m, enc_w, enc_h);
+                                let (p, q) = mirror_panel_pose(head_anchor, panel_distance_m);
+                                panel_pos = p;
+                                panel_quat = q;
+                                layout_dirty = true;
+                                format!(
+                                    "ok size={:.2}x{:.2}m dist={panel_distance_m:.2}m\n",
+                                    panel_size_m[0], panel_size_m[1]
+                                )
+                            }
+                            _ => "err invalid width/distance\n".to_owned(),
+                        },
+                        ["max-size", val] => {
+                            let parsed = if val.eq_ignore_ascii_case("native") {
+                                Ok(None)
+                            } else {
+                                parse_wxh(val, "max-size").map(Some)
+                            };
+                            match parsed {
+                                Ok(ms) => {
+                                    target_max_size = ms;
+                                    worker.shutdown();
+                                    worker = MirrorCaptureWorker::spawn(
+                                        target_output.clone(),
+                                        target_max_size,
+                                        Arc::clone(&shared),
+                                        Arc::clone(&capture_active),
+                                    );
+                                    needs_keyframe = true;
+                                    frame_dirty = true;
+                                    format!("ok max-size={target_max_size:?}\n")
+                                }
+                                Err(msg) => format!("err {msg}\n"),
+                            }
+                        }
+                        ["status"] => {
+                            let (out_n, back_n, frame_gen, cap_ms, conv_ms) = shared
+                                .lock()
+                                .map(|g| {
+                                    (
+                                        g.output_name.clone(),
+                                        g.backend.clone(),
+                                        g.generation,
+                                        g.last_capture_ms,
+                                        g.last_convert_ms,
+                                    )
+                                })
+                                .unwrap_or_default();
+                            format!(
+                                "output={out_n} backend={back_n} encoder={} res={enc_w}x{enc_h} qp={} \
+                                 panel={:.2}x{:.2}m@{panel_distance_m:.2}m client={} \
+                                 cap_fps={latest_cap_fps:.1} enc_fps={latest_enc_fps:.1} \
+                                 disp_fps={latest_disp_fps:.1} dec_fps={latest_dec_fps:.1} gpu_ms={latest_gpu_ms:.2} \
+                                 gen={frame_gen} cap_ms={cap_ms:.1} conv_ms={conv_ms:.1}\n",
+                                encoder.backend().as_str(),
+                                encoder.qp(),
+                                panel_size_m[0],
+                                panel_size_m[1],
+                                client.is_some()
+                            )
+                        }
+                        _ => {
+                            "err unknown command (use: recenter | output <NAME|auto> | size <W> [DIST] | max-size <WxH|native> | status)\n"
+                                .to_owned()
+                        }
+                    };
+                    let _ = conn.write_all(reply.as_bytes());
+                }
+            }
+        }
+
+        // 2. Hot-reload shader file on change
+        if let Some(path) = cfg.shader_path.as_ref()
+            && last_shader_check.elapsed() >= Duration::from_millis(150)
+        {
+            last_shader_check = Instant::now();
+            if let Ok(meta) = fs::metadata(path)
+                && let Ok(mtime) = meta.modified()
+                && shader_mtime != Some(mtime)
+                && let Ok(new_src) = fs::read_to_string(path)
+            {
+                shader_mtime = Some(mtime);
+                if new_src != shader_src {
+                    shader_src = new_src;
+                    shader_id += 1;
+                    eprintln!(
+                        "[schorl-native] hot-reloading shader #{shader_id} from {}",
+                        path.display()
+                    );
+                    if let Some(c) = client.as_mut()
+                        && let Err(e) = write_shader_source(&mut c.writer, shader_id, &shader_src)
+                    {
+                        eprintln!("[schorl-native] client disconnected on shader push: {e}");
+                        client = None;
+                    }
+                }
+            }
+        }
+
+        // 3. Accept incoming Quest 3 connection
+        match listener.accept() {
+            Ok((stream, peer)) => {
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                match stream.try_clone() {
+                    Ok(reader_stream) => {
+                        let _ = reader_stream.set_nonblocking(false);
+                        let rx = spawn_reader_thread(reader_stream);
+                        eprintln!("[schorl-native] Quest 3 client connected from {peer}");
+                        let mut connected = ConnectedClient { writer: stream, rx };
+                        // Push pure-black shader and explicitly disable shader cursor overlay
+                        // (real OS cursor is baked directly into the mirrored Hyprland stream).
+                        let init_ok =
+                            write_shader_source(&mut connected.writer, shader_id, &shader_src)
+                                .is_ok()
+                                && write_host_cursor(&mut connected.writer, 0, 0.5, 0.5, 0).is_ok();
+                        if init_ok {
+                            client = Some(connected);
+                            layout_dirty = true;
+                            needs_keyframe = true;
+                            frame_dirty = true;
+                            initial_head_centered = false;
+                            last_head_pose_at = None;
+                            settle_recenter_at = None;
+                        }
+                    }
+                    Err(e) => eprintln!("[schorl-native] stream clone failed: {e}"),
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => eprintln!("[schorl-native] accept error: {e}"),
+        }
+
+        // 4. Drain Quest 3 client messages
+        let mut disconnect = false;
+        let mut ctrl_events = Vec::new();
+        let mut head_event: Option<HeadPosePacket> = None;
+        if let Some(c) = client.as_ref() {
+            loop {
+                match c.rx.try_recv() {
+                    Ok(Ok(Some(ClientMessage::Controller(ctrl)))) => ctrl_events.push(ctrl),
+                    Ok(Ok(Some(ClientMessage::HeadPose(hp)))) => head_event = Some(hp),
+                    Ok(Ok(Some(ClientMessage::ReqKeyframe))) => {
+                        needs_keyframe = true;
+                    }
+                    Ok(Ok(Some(ClientMessage::ShaderStatus(st)))) => {
+                        if st.ok {
+                            eprintln!("[quest3] shader #{} compiled & active!", st.shader_id);
+                        } else {
+                            eprintln!(
+                                "[quest3] shader #{} COMPILE ERROR (kept previous):\n{}",
+                                st.shader_id, st.log
+                            );
+                        }
+                    }
+                    Ok(Ok(Some(ClientMessage::Telemetry(tel)))) => {
+                        latest_disp_fps = tel.display_fps;
+                        latest_dec_fps = tel.decode_fps;
+                        latest_gpu_ms = tel.gpu_frame_ms;
+                        eprintln!(
+                            "[quest3] display={:.1} fps  decode={:.1} fps  host_cap={:.1} fps  host_enc={:.1} fps  frame={:.2} ms  drops={}  shader=#{}",
+                            tel.display_fps,
+                            tel.decode_fps,
+                            latest_cap_fps,
+                            latest_enc_fps,
+                            tel.gpu_frame_ms,
+                            tel.decode_drops,
+                            tel.active_shader_id
+                        );
+                    }
+                    Ok(Ok(None)) => {
+                        eprintln!("[schorl-native] Quest 3 client disconnected cleanly");
+                        disconnect = true;
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        eprintln!("[schorl-native] Quest 3 read error: {e}");
+                        disconnect = true;
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnect = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnect {
+            client = None;
+            grab = None;
+        }
+
+        // 5. Automatic mount/resume eye-level recenter + 0.65s settle recenter
+        if let Some(hp) = head_event {
+            let now = Instant::now();
+            let resumed_after_gap = last_head_pose_at
+                .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(1500));
+            last_head_pose_at = Some(now);
+            head_anchor = HeadAnchor {
+                pos: Vec3::new(hp.pos[0], hp.pos[1], hp.pos[2]),
+                forward_yaw: forward_yaw_from_quat(hp.quat),
+            };
+            has_head_pose = true;
+            if !initial_head_centered || resumed_after_gap {
+                let (p, q) = mirror_panel_pose(head_anchor, panel_distance_m);
+                panel_pos = p;
+                panel_quat = q;
+                initial_head_centered = true;
+                last_centered_anchor = Some(head_anchor);
+                settle_recenter_at = Some(now + Duration::from_millis(650));
+                settle_recenter_count = 0;
+                layout_dirty = true;
+                eprintln!(
+                    "[schorl-native] auto-centered Hyprland panel ({}, pos=({:.2},{:.2},{:.2}), yaw={:.0} deg)",
+                    if resumed_after_gap { "mount/resume" } else { "initial" },
+                    head_anchor.pos.x,
+                    head_anchor.pos.y,
+                    head_anchor.pos.z,
+                    head_anchor.forward_yaw.to_degrees()
+                );
+            }
+        }
+
+        if let Some(due) = settle_recenter_at
+            && Instant::now() >= due
+            && has_head_pose
+        {
+            let drifted = last_centered_anchor.is_none_or(|prev| {
+                let dp = head_anchor.pos.sub(prev.pos).length();
+                let mut dyaw = (head_anchor.forward_yaw - prev.forward_yaw).abs();
+                if dyaw > std::f32::consts::PI {
+                    dyaw = std::f32::consts::TAU - dyaw;
+                }
+                dp > 0.08 || dyaw > 10.0f32.to_radians()
+            });
+            if drifted {
+                let (p, q) = mirror_panel_pose(head_anchor, panel_distance_m);
+                panel_pos = p;
+                panel_quat = q;
+                last_centered_anchor = Some(head_anchor);
+                layout_dirty = true;
+                eprintln!(
+                    "[schorl-native] settle-recentered Hyprland panel (pos=({:.2},{:.2},{:.2}), yaw={:.0} deg)",
+                    head_anchor.pos.x,
+                    head_anchor.pos.y,
+                    head_anchor.pos.z,
+                    head_anchor.forward_yaw.to_degrees()
+                );
+                if settle_recenter_count < 2 {
+                    settle_recenter_count += 1;
+                    settle_recenter_at = Some(Instant::now() + Duration::from_millis(650));
+                } else {
+                    settle_recenter_at = None;
+                }
+            } else {
+                settle_recenter_at = None;
+            }
+        }
+
+        // 6. Optional Quest controller panel adjustment (B/Y recenter, Grip+Stick move/resize)
+        for ctrl in ctrl_events {
+            let hand_idx = usize::from(ctrl.hand.min(1));
+            let prev = prev_buttons[hand_idx];
+            prev_buttons[hand_idx] = ctrl.buttons;
+
+            let origin = Vec3::new(ctrl.origin[0], ctrl.origin[1], ctrl.origin[2]);
+            let dir = normalize_vec3(Vec3::new(ctrl.dir[0], ctrl.dir[1], ctrl.dir[2]));
+
+            if (ctrl.buttons & BTN_SECONDARY) != 0 && (prev & BTN_SECONDARY) == 0 {
+                let anchor = if has_head_pose {
+                    head_anchor
+                } else {
+                    HeadAnchor {
+                        pos: Vec3::new(origin.x, (origin.y + 0.14).clamp(0.85, 2.0), origin.z),
+                        forward_yaw: dir.x.atan2(-dir.z),
+                    }
+                };
+                grab = None;
+                let (p, q) = mirror_panel_pose(anchor, panel_distance_m);
+                panel_pos = p;
+                panel_quat = q;
+                layout_dirty = true;
+            }
+
+            let grip_now = (ctrl.buttons & BTN_GRIP) != 0;
+            let grip_prev = (prev & BTN_GRIP) != 0;
+            if let Some((ghand, gdist, goff)) = grab.as_mut()
+                && *ghand == ctrl.hand
+            {
+                if !grip_now {
+                    grab = None;
+                    layout_dirty = true;
+                } else {
+                    if ctrl.stick[1].abs() > 0.15 {
+                        *gdist = (*gdist + ctrl.stick[1] * 0.03).clamp(0.55, 5.0);
+                        panel_distance_m = *gdist;
+                    }
+                    if ctrl.stick[0].abs() > 0.2 {
+                        panel_width_m =
+                            (panel_width_m * (1.0 + ctrl.stick[0] * 0.02)).clamp(0.60, 4.50);
+                        panel_size_m = mirror_panel_size(panel_width_m, enc_w, enc_h);
+                    }
+                    let target = Vec3::new(
+                        origin.x + dir.x * *gdist + goff.x,
+                        origin.y + dir.y * *gdist + goff.y,
+                        origin.z + dir.z * *gdist + goff.z,
+                    );
+                    panel_pos = target;
+                    let eye = if has_head_pose { head_anchor.pos } else { origin };
+                    let face_yaw = (eye.x - target.x).atan2(eye.z - target.z);
+                    panel_quat = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), face_yaw);
+                    layout_dirty = true;
+                }
+            } else if grip_now
+                && !grip_prev
+                && grab.is_none()
+                && let Some((hit_t, _, _)) =
+                    ray_intersect_window(origin, dir, panel_pos, panel_quat, panel_size_m)
+            {
+                let hit_pt = Vec3::new(
+                    origin.x + dir.x * hit_t,
+                    origin.y + dir.y * hit_t,
+                    origin.z + dir.z * hit_t,
+                );
+                grab = Some((ctrl.hand, hit_t, panel_pos.sub(hit_pt)));
+                layout_dirty = true;
+            }
+        }
+
+        // 7. Snapshot latest captured frame & detect output resolution changes
+        if let Ok(g) = shared.lock()
+            && g.generation > 0
+            && g.width >= 16
+            && g.height >= 16
+            && !g.yuv420p.is_empty()
+        {
+            if !frame_available {
+                frame_available = true;
+                layout_dirty = true;
+            }
+            if g.generation != seen_gen || local_yuv.is_empty() {
+                if g.width != enc_w || g.height != enc_h {
+                    enc_w = g.width;
+                    enc_h = g.height;
+                    panel_size_m = mirror_panel_size(panel_width_m, enc_w, enc_h);
+                    layout_dirty = true;
+                    needs_keyframe = true;
+                    encoder = start_encoder(&cfg, enc_w, enc_h)?;
+                    eprintln!(
+                        "[schorl-native] reconfigured mirror encoder -> {}x{} ({})",
+                        enc_w,
+                        enc_h,
+                        encoder.backend().as_str()
+                    );
+                }
+                if local_yuv.len() != g.yuv420p.len() {
+                    local_yuv.resize(g.yuv420p.len(), 0);
+                }
+                local_yuv.copy_from_slice(&g.yuv420p);
+                seen_gen = g.generation;
+                frame_dirty = true;
+            }
+        }
+
+        // 8. Push single-panel SCENE_LAYOUT when pose/size/grab/resolution changes
+        if layout_dirty
+            && let Some(c) = client.as_mut()
+        {
+            let mut flags = WIN_FLAG_FOCUSED;
+            if frame_available {
+                flags |= WIN_FLAG_MAPPED;
+            }
+            if grab.is_some() {
+                flags |= WIN_FLAG_GRABBED;
+            }
+            let uv_rect = [
+                0.5 / enc_w as f32,
+                0.5 / enc_h as f32,
+                (enc_w as f32 - 0.5) / enc_w as f32,
+                (enc_h as f32 - 0.5) / enc_h as f32,
+            ];
+            let entry = SceneWindowEntry {
+                window_id: 1,
+                pos: [panel_pos.x, panel_pos.y, panel_pos.z],
+                quat: [panel_quat.x, panel_quat.y, panel_quat.z, panel_quat.w],
+                size_m: panel_size_m,
+                uv_rect,
+                flags,
+                pixel_w: enc_w,
+                pixel_h: enc_h,
+            };
+            if let Err(e) = write_scene_layout(&mut c.writer, &[entry]) {
+                eprintln!("[schorl-native] layout write failed: {e}");
+                client = None;
+            } else {
+                layout_dirty = false;
+            }
+        }
+
+        // 9. Encode & push VIDEO_FRAME (damage-driven: 0% CPU when static, tail-flushes last cursor pos)
+        if frame_available
+            && !local_yuv.is_empty()
+            && let Some(c) = client.as_mut()
+        {
+            let interval_ok = last_encode.elapsed() >= Duration::from_millis(12);
+            let flush_tail = needs_tail_flush && !frame_dirty && interval_ok;
+            if needs_keyframe || (frame_dirty && interval_ok) || flush_tail {
+                let was_dirty = frame_dirty || needs_keyframe;
+                if needs_keyframe {
+                    if let Err(e) = encoder.reset_for_keyframe() {
+                        eprintln!("[schorl-native] encoder reset failed: {e}");
+                    }
+                    needs_keyframe = false;
+                }
+                match encoder.encode_yuv420p(&local_yuv) {
+                    Ok(unit) => {
+                        frame_dirty = false;
+                        needs_tail_flush = was_dirty;
+                        last_encode = Instant::now();
+                        stat_enc_frames += 1;
+                        frame_seq = frame_seq.wrapping_add(1);
+                        let pts_us = started.elapsed().as_micros() as u64;
+                        if let Err(e) = write_video_frame(
+                            &mut c.writer,
+                            enc_w as u16,
+                            enc_h as u16,
+                            frame_seq,
+                            pts_us,
+                            unit.is_keyframe,
+                            &unit.annex_b,
+                        ) {
+                            eprintln!("[schorl-native] video write failed: {e}");
+                            client = None;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[schorl-native] mirror encode error: {e}");
+                    }
+                }
+            }
+        }
+
+        capture_active.store(client.is_some(), Ordering::Relaxed);
+
+        let stat_dt = stat_window_start.elapsed().as_secs_f32();
+        if stat_dt >= 1.0 {
+            let cap_now = shared.lock().map(|g| g.capture_count).unwrap_or(0);
+            latest_cap_fps = (cap_now.saturating_sub(stat_cap_start_count) as f32) / stat_dt;
+            latest_enc_fps = (stat_enc_frames as f32) / stat_dt;
+            stat_cap_start_count = cap_now;
+            stat_enc_frames = 0;
+            stat_window_start = Instant::now();
+        }
+
+        thread::sleep(Duration::from_millis(2));
+    }
 }
 
 fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
@@ -526,7 +1384,8 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
         encoder.qp()
     );
 
-    let (mut shader_src, mut shader_mtime) = load_shader_text(cfg.shader_path.as_ref());
+    let (mut shader_src, mut shader_mtime) =
+        load_shader_text(cfg.shader_path.as_ref(), DEFAULT_SHADER_SRC);
     let mut shader_id: u32 = 1;
     let mut last_shader_check = Instant::now();
 

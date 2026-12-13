@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Launch script for Schorl Quest 3 Native Full-Dive Shader Coding Environment.
+# Launch script for Schorl Quest 3 Native XR (default: Pure-Black Hyprland Mirror).
 # Strictly targets Quest 3 via explicit serial (-s) so TouchDeck tablet is never touched.
 
 ROOT="$(cd -- "$(dirname -- "$0")/.." && pwd)"
@@ -10,13 +10,23 @@ APK="$ROOT/quest-client/app/build/outputs/apk/debug/app-debug.apk"
 HOST_BIN="$ROOT/target/release/schorl-native"
 LAUNCHER_BIN="$ROOT/target/release/schorl-launcher"
 PORT="${SCHORL_PORT:-27189}"
-SHADER="${SCHORL_SHADER:-$ROOT/shaders/default_world.frag}"
-ENCODER="${SCHORL_ENCODER:-auto}"
+MODE="${SCHORL_MODE:-mirror}"
+MIRROR_OUTPUT="${SCHORL_MIRROR_OUTPUT:-HDMI-A-1}"
+PANEL_WIDTH="${SCHORL_PANEL_WIDTH:-2.35}"
+PANEL_DISTANCE="${SCHORL_PANEL_DISTANCE:-1.45}"
+MAX_SIZE="${SCHORL_MAX_SIZE:-native}"
+ENCODER="${SCHORL_ENCODER:-x264}"
 ATLAS="${SCHORL_ATLAS:-3840x2160}"
 WINDOW_SIZE="${SCHORL_WINDOW_SIZE:-1600x1000}"
 QP="${SCHORL_QP:-16}"
 RENDER_SCALE="${SCHORL_RENDER_SCALE:-1.25}"
 QUEST_SERIAL="${SCHORL_QUEST_SERIAL:-}"
+
+if [[ "$MODE" == "mirror" ]]; then
+    SHADER="${SCHORL_SHADER:-$ROOT/shaders/pure_black_desktop.frag}"
+else
+    SHADER="${SCHORL_SHADER:-$ROOT/shaders/default_world.frag}"
+fi
 
 if [[ -z "$QUEST_SERIAL" ]]; then
     QUEST_SERIAL="$("$ADB" devices | awk '$2=="device" && $1 ~ /^2G0YC/ {print $1; exit}')"
@@ -29,7 +39,7 @@ if [[ -z "$QUEST_SERIAL" ]]; then
     exit 1
 fi
 
-echo "[quest-native] Using Quest 3 serial: $QUEST_SERIAL"
+echo "[quest-native] Using Quest 3 serial: $QUEST_SERIAL (mode=$MODE)"
 if [[ -f "$APK" && "${SCHORL_SKIP_INSTALL:-0}" != "1" ]]; then
     echo "[quest-native] Installing $APK ..."
     "$ADB" -s "$QUEST_SERIAL" install -r "$APK"
@@ -46,17 +56,28 @@ ARGS=(
     --bind "127.0.0.1:$PORT"
     --shader "$SHADER"
     --encoder "$ENCODER"
-    --atlas "$ATLAS"
-    --window-size "$WINDOW_SIZE"
     --qp "$QP"
 )
 
-if [[ $# -gt 0 ]]; then
-    ARGS+=(-- "$@")
+if [[ "$MODE" == "mirror" ]]; then
+    ARGS+=(
+        --mirror-output "$MIRROR_OUTPUT"
+        --panel-width "$PANEL_WIDTH"
+        --panel-distance "$PANEL_DISTANCE"
+        --max-size "$MAX_SIZE"
+    )
 else
-    ARGS+=(--exec "foot" --exec "foot")
-    if [[ -x "$LAUNCHER_BIN" && "${SCHORL_NO_LAUNCHER:-0}" != "1" ]]; then
-        ARGS+=(--exec "$LAUNCHER_BIN")
+    ARGS+=(
+        --atlas "$ATLAS"
+        --window-size "$WINDOW_SIZE"
+    )
+    if [[ $# -gt 0 ]]; then
+        ARGS+=(-- "$@")
+    else
+        ARGS+=(--exec "foot" --exec "foot")
+        if [[ -x "$LAUNCHER_BIN" && "${SCHORL_NO_LAUNCHER:-0}" != "1" ]]; then
+            ARGS+=(--exec "$LAUNCHER_BIN")
+        fi
     fi
 fi
 

@@ -11,6 +11,9 @@ WiVRn（ホスト側両眼 3D 描画＋ステレオ動画配信）を経由し�
 
 ## 起動手順（USB 接続・1 コマンド）
 
+既定モードは **純黒空間 (`#000000`) ＋ 実 Hyprland デスクトップ (`HDMI-A-1` 4K) ミラーモード** です。
+別コンポジタや入力ダミー窓を立てないため、物理マウス（本物のカーソル込み）・物理キーボード・日本語 IME が Hyprland ネイティブのまま 100% 動作します。
+
 1. Quest 3 を USB 接続し、ヘッドセット内で **USB デバッグ許可（常に許可）** を承認する（`adb devices` で `2G0YC... device` になることを確認）。
 2. 起動スクリプトを実行：
 
@@ -19,8 +22,14 @@ scripts/run-quest-native.sh
 ```
 
 - 対象はシリアル `2G0YC...`（Quest 3）のみ。TouchDeck タブレット（`R5GL13CQFSJ`）には一切触れません。
-- デフォルトで `foot` × 2 窓 ＋ `schorl-launcher`（計 3 窓、重なりゼロのエルゴノミクス配置）を起動し、装着者の実ヘッド位置・向きに合わせて自動正面配置します。
-- 別の Linux アプリを 3D 空間へ追加したいときは、ログに出た `WAYLAND_DISPLAY=...` を指定するか、ショートカット／ランチャーから起動します。
+- TouchDeck の VCN 3.1.2 と競合しないよう、既定で CPU エンコーダ（`libx264` BT.709 `CRF 16`）を使用します。
+- 実行中のライブ制御（リセンター・モニタ切替・サイズ変更・状態確認）：
+  - `target/release/schorl-native --ctl recenter` — 目の前正面（アイレベル）へ即時リセンター
+  - `target/release/schorl-native --ctl output DP-1`（または `HDMI-A-1`） — ミラー対象 Hyprland モニタを即時切替
+  - `target/release/schorl-native --ctl size 2.5 1.45` — パネル幅(m)と距離(m)を即時変更
+  - `target/release/schorl-native --ctl max-size 2560x1440`（または `native`） — 配信解像度上限の即時切替
+  - `target/release/schorl-native --ctl status` — 現在の解像度・FPS・接続状態を表示
+- 旧マルチウィンドウ nested compositor モードを使いたい場合は `SCHORL_MODE=compositor scripts/run-quest-native.sh` を指定します。
 
 ## 環境変数オプション
 
