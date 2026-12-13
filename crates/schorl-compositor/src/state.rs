@@ -42,6 +42,7 @@ use smithay::{
 
 use crate::buffer::{ClientBufferKind, ClientTextureImporter, ShmBufferView};
 use crate::journal::Journal;
+use crate::text_input::TextInputBridge;
 use crate::window::{RingPlacement, WindowId, WindowRegistry};
 
 /// 一つのクライアント接続に紐づくデータ。
@@ -111,8 +112,9 @@ pub struct SchorlCompositor {
     pub(crate) xdg_shell_state: XdgShellState,
     pub(crate) shm_state: ShmState,
     pub(crate) dmabuf_state: DmabufState,
-    pub(crate) dmabuf_global: DmabufGlobal,
+    pub(crate) dmabuf_global: Option<DmabufGlobal>,
     pub(crate) data_device_state: DataDeviceState,
+    pub(crate) text_input: TextInputBridge,
     pub(crate) seat_state: SeatState<Self>,
     pub(crate) seat: Seat<Self>,
     pub(crate) output: Output,
@@ -155,6 +157,8 @@ pub struct CompositorSetup {
     pub seat_name: String,
     /// dmabuf global に申告する format。
     pub dmabuf_formats: Vec<DrmFormat>,
+    /// `zwp_linux_dmabuf_v1` global を広告するか (`false` でクライアントへ `wl_shm` を選ばせる)。
+    pub advertise_dmabuf: bool,
 }
 
 impl std::fmt::Debug for CompositorSetup {
@@ -164,6 +168,7 @@ impl std::fmt::Debug for CompositorSetup {
             .field("default_window_size", &self.default_window_size)
             .field("seat_name", &self.seat_name)
             .field("dmabuf_formats", &self.dmabuf_formats.len())
+            .field("advertise_dmabuf", &self.advertise_dmabuf)
             .finish_non_exhaustive()
     }
 }
@@ -179,6 +184,7 @@ impl CompositorSetup {
             default_window_size: (1280, 720),
             seat_name: "schorl".to_owned(),
             dmabuf_formats: default_dmabuf_formats(),
+            advertise_dmabuf: true,
         }
     }
 }
@@ -194,14 +200,17 @@ impl SchorlCompositor {
             default_window_size,
             seat_name,
             dmabuf_formats,
+            advertise_dmabuf,
         } = setup;
 
         let compositor_state = CompositorState::new::<Self>(display);
         let xdg_shell_state = XdgShellState::new::<Self>(display);
         let shm_state = ShmState::new::<Self>(display, Vec::new());
         let data_device_state = DataDeviceState::new::<Self>(display);
+        let text_input = TextInputBridge::new(display);
         let mut dmabuf_state = DmabufState::new();
-        let dmabuf_global = dmabuf_state.create_global::<Self>(display, dmabuf_formats);
+        let dmabuf_global = advertise_dmabuf
+            .then(|| dmabuf_state.create_global::<Self>(display, dmabuf_formats));
 
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(display, seat_name);
@@ -251,6 +260,7 @@ impl SchorlCompositor {
             dmabuf_state,
             dmabuf_global,
             data_device_state,
+            text_input,
             seat_state,
             seat,
             output,
@@ -286,8 +296,52 @@ impl SchorlCompositor {
     }
 
     /// dmabuf global。取り込む面が feedback を差し替えるときに要る。
-    pub const fn dmabuf_global(&self) -> &DmabufGlobal {
-        &self.dmabuf_global
+    pub fn dmabuf_global(&self) -> Option<&DmabufGlobal> {
+        self.dmabuf_global.as_ref()
+    }
+
+    /// フォーカス中クライアントへ IME 変換中文字列 (`zwp_text_input_v3`) を送る。
+    pub fn ime_preedit(&self, text: Option<&str>, cursor_begin: i32, cursor_end: i32) {
+        self.text_input.send_preedit(text, cursor_begin, cursor_end);
+    }
+
+    /// フォーカス中クライアントへ IME 確定文字列 (`zwp_text_input_v3`) を送る。
+    pub fn ime_commit(&self, text: &str) {
+        self.text_input.send_commit(text);
+    }
+
+    /// 指定ウィンドウへ `xdg_toplevel` の新しい画素サイズを要求する。
+    pub fn resize_window(&mut self, window: &WindowId, width_px: i32, height_px: i32) -> Result<()> {
+        let tracked = self.windows.get(window).ok_or_else(|| {
+            Error::new(
+                ErrorCode::InvalidArgument,
+                "no such window is being tracked",
+                self.journal.trace_id().clone(),
+            )
+            .with_detail("window", window.as_str())
+        })?;
+        let toplevel = tracked.handle().clone();
+        toplevel.with_pending_state(|state| {
+            state.size = Some((width_px.max(64), height_px.max(64)).into());
+        });
+        toplevel.send_configure();
+        Ok(())
+    }
+
+    /// 指定ウィンドウの `xdg_toplevel` タイトルまたは `app_id` を返す。
+    pub fn window_title(&self, window: &WindowId) -> Option<String> {
+        use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
+
+        let tracked = self.windows.get(window)?;
+        with_states(tracked.handle().wl_surface(), |states| {
+            let guard = states.data_map.get::<XdgToplevelSurfaceData>()?.lock().ok()?;
+            guard
+                .title
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .or(guard.app_id.as_deref().filter(|a| !a.is_empty()))
+                .map(str::to_owned)
+        })
     }
 
     /// schorl が持つ seat。
@@ -576,6 +630,7 @@ impl smithay::input::SeatHandler for SchorlCompositor {
     }
 
     fn focus_changed(&mut self, _seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        self.text_input.set_focus(focused.cloned());
         let named = focused
             .and_then(|surface| {
                 self.windows

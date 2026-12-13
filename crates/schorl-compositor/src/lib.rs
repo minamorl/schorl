@@ -35,6 +35,7 @@ pub mod keyboard;
 pub mod pointer;
 pub mod socket;
 pub mod state;
+pub mod text_input;
 pub mod window;
 
 #[cfg(feature = "nested-winit")]

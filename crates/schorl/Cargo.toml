@@ -25,6 +25,7 @@ openxr = "0.22.0"
 # 既存の試験用クライアントと同じ版を使う。
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client"] }
+winit = "0.30"
 
 [lints]
 workspace = true
