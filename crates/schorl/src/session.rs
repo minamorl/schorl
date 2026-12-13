@@ -55,7 +55,12 @@ pub struct SchorlSession {
     journal: Journal,
     started: Instant,
     frames_submitted: u64,
+    initial_placement: InitialPlacement,
 }
+
+#[path = "initial_placement.rs"]
+mod initial_placement;
+use initial_placement::InitialPlacement;
 
 impl core::fmt::Debug for SchorlSession {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -176,6 +181,7 @@ impl SchorlSession {
             journal,
             started: Instant::now(),
             frames_submitted: 0,
+            initial_placement: InitialPlacement::Waiting(None),
         })
     }
 
@@ -278,7 +284,28 @@ impl SchorlSession {
             self.apply(event, time_ms, &mut outcome)?;
         }
 
-        let placements = self.placements();
+        let previous_display_time = self.xr.last_display_time();
+        let mut placements = self.placements();
+        let first_work_window = match &self.initial_placement {
+            InitialPlacement::Waiting(_) => {
+                placements.clear();
+                None
+            }
+            InitialPlacement::Ready(head) => {
+                let poses =
+                    head.window_poses(placements.iter().map(|window| window.plane.size().width_m));
+                let windows = self.compositor.state_mut().windows_mut();
+                for (placement, pose) in placements.iter_mut().zip(poses) {
+                    let pose = schorl_panel::PanelPose::world(pose);
+                    placement.plane = placement.plane.with_pose(pose);
+                    if let Some(window) = windows.get_mut(&placement.id) {
+                        window.set_plane_pose(pose);
+                    }
+                }
+                placements.first().map(|placement| placement.id.clone())
+            }
+            InitialPlacement::Presented => None,
+        };
         // 消えたウィンドウを掴んだままにしない。
         if let Some(held) = self.grabs.held_window().cloned()
             && !placements.iter().any(|p| p.id == held)
@@ -292,7 +319,29 @@ impl SchorlSession {
         if self.xr.is_running() {
             let (submitted, captured) = self
                 .xr
-                .submit_frame_capturing(self.stage.surfaces(), capture_view0)?;
+                .submit_frame_capturing(
+                    if matches!(self.initial_placement, InitialPlacement::Presented)
+                        || first_work_window
+                            .as_ref()
+                            .is_some_and(|id| self.stage.holds(id))
+                    {
+                        self.stage.surfaces()
+                    } else {
+                        &[]
+                    },
+                    capture_view0,
+                )
+                .inspect(|(submitted, _)| {
+                    if *submitted
+                        && first_work_window
+                            .as_ref()
+                            .is_some_and(|id| self.stage.holds(id))
+                    {
+                        self.initial_placement = InitialPlacement::Presented;
+                    }
+                    self.initial_placement
+                        .sample(&self.xr, previous_display_time);
+                })?;
             outcome.submitted = submitted;
             outcome.captured = captured;
             if submitted {
