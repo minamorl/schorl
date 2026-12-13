@@ -12,9 +12,16 @@
 //! - `Ctrl+Alt+L`: open the VR app launcher (`schorl-launcher`)
 //! - `Ctrl+Alt+B`: open an isolated Wayland Chromium browser inside VR
 
+use std::fs::File;
+use std::io::Write as _;
+use std::os::fd::AsFd as _;
 use std::time::Duration;
 
 use schorl_input::{ButtonState, Keycode, PointerButton};
+use wayland_client::backend::{Backend, ObjectId};
+use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::protocol::{wl_buffer, wl_registry, wl_shm, wl_shm_pool, wl_surface};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy as _, QueueHandle, delegate_noop};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
@@ -22,6 +29,8 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::ModifiersState;
 use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
 use winit::platform::scancode::PhysicalKeyExtScancode;
+use winit::platform::wayland::WindowAttributesExtWayland as _;
+use winit::raw_window_handle::{HasDisplayHandle as _, HasWindowHandle as _, RawDisplayHandle, RawWindowHandle};
 use winit::window::{Window, WindowId};
 
 /// Input event captured from the physical Linux host keyboard/mouse/IME window.
@@ -135,7 +144,11 @@ impl NativeHostInput {
 
 #[derive(Default)]
 struct InputApp {
+    // Drop `presenter` before `window` so `wl_buffer`/`wl_shm_pool` cleanup
+    // flushes while winit's underlying `wl_display` is still alive.
+    presenter: Option<WaylandShmPresenter>,
     window: Option<Window>,
+    focused: bool,
     events: Vec<NativeHostInputEvent>,
     modifiers: ModifiersState,
 }
@@ -146,10 +159,13 @@ impl ApplicationHandler for InputApp {
             return;
         }
         let attrs = Window::default_attributes()
+            .with_name("schorl-native", "schorl-native")
             .with_title("schorl-native [focus to type in Quest 3 | F8: win | F9: zoom | F10: recenter | C-A-t: term]")
             .with_inner_size(LogicalSize::new(720.0, 260.0));
         if let Ok(win) = event_loop.create_window(attrs) {
             win.set_ime_allowed(true);
+            self.presenter = WaylandShmPresenter::attach(&win);
+            win.request_redraw();
             self.window = Some(win);
         }
     }
@@ -164,6 +180,24 @@ impl ApplicationHandler for InputApp {
             return;
         };
         match event {
+            WindowEvent::Resized(size) => {
+                if let Some(presenter) = self.presenter.as_mut() {
+                    presenter.present(size.width, size.height, window.scale_factor(), self.focused);
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                let sz = window.inner_size();
+                if let Some(presenter) = self.presenter.as_mut() {
+                    presenter.present(sz.width, sz.height, window.scale_factor(), self.focused);
+                }
+            }
+            WindowEvent::Focused(focused) => {
+                self.focused = focused;
+                let sz = window.inner_size();
+                if let Some(presenter) = self.presenter.as_mut() {
+                    presenter.present(sz.width, sz.height, window.scale_factor(), self.focused);
+                }
+            }
             WindowEvent::CloseRequested => {
                 self.events.push(NativeHostInputEvent::CloseRequested);
                 event_loop.exit();
@@ -289,5 +323,190 @@ const fn map_state(state: ElementState) -> ButtonState {
     match state {
         ElementState::Pressed => ButtonState::Pressed,
         ElementState::Released => ButtonState::Released,
+    }
+}
+
+/// Minimal Wayland `wl_shm` surface presenter so `winit`'s host input window
+/// commits an actual buffer and gets mapped/focusable by Wayland compositors
+/// such as Hyprland.
+struct WaylandShmPresenter {
+    conn: Connection,
+    queue: EventQueue<ShmDispatch>,
+    shm: wl_shm::WlShm,
+    surface: wl_surface::WlSurface,
+    active: Option<ShmSlot>,
+    last_state: Option<(u32, u32, bool)>,
+    seq: u64,
+}
+
+struct ShmSlot {
+    _file: File,
+    pool: wl_shm_pool::WlShmPool,
+    buffer: wl_buffer::WlBuffer,
+}
+
+struct ShmDispatch;
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for ShmDispatch {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+delegate_noop!(ShmDispatch: ignore wl_shm::WlShm);
+delegate_noop!(ShmDispatch: ignore wl_shm_pool::WlShmPool);
+delegate_noop!(ShmDispatch: ignore wl_buffer::WlBuffer);
+delegate_noop!(ShmDispatch: ignore wl_surface::WlSurface);
+
+impl WaylandShmPresenter {
+    fn attach(window: &Window) -> Option<Self> {
+        let display_ptr = match window.display_handle().ok()?.as_raw() {
+            RawDisplayHandle::Wayland(h) => h.display.as_ptr(),
+            _ => return None,
+        };
+        let surface_ptr = match window.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Wayland(h) => h.surface.as_ptr(),
+            _ => return None,
+        };
+        // SAFETY: `winit::window::Window` keeps the underlying `wl_display` and
+        // `wl_surface` alive for at least as long as `InputApp::window` lives
+        // (and `presenter` is dropped before or together with `window`).
+        let backend = unsafe { Backend::from_foreign_display(display_ptr.cast()) };
+        let conn = Connection::from_backend(backend);
+        let (globals, queue) = registry_queue_init::<ShmDispatch>(&conn).ok()?;
+        let qh = queue.handle();
+        let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).ok()?;
+        let surface_id =
+            unsafe { ObjectId::from_ptr(wl_surface::WlSurface::interface(), surface_ptr.cast()) }
+                .ok()?;
+        let surface = wl_surface::WlSurface::from_id(&conn, surface_id).ok()?;
+        Some(Self {
+            conn,
+            queue,
+            shm,
+            surface,
+            active: None,
+            last_state: None,
+            seq: 0,
+        })
+    }
+
+    fn present(&mut self, raw_w: u32, raw_h: u32, scale_factor: f64, focused: bool) {
+        let align = (scale_factor.ceil() as u32).clamp(1, 4);
+        let w = (raw_w / align).max(1) * align;
+        let h = (raw_h / align).max(1) * align;
+        if w == 0 || h == 0 || w > 8192 || h > 8192 {
+            return;
+        }
+        if self.last_state == Some((w, h, focused)) {
+            return;
+        }
+        let Ok(slot) = self.build_slot(w, h, focused) else {
+            return;
+        };
+        self.surface.attach(Some(&slot.buffer), 0, 0);
+        self.surface.damage_buffer(0, 0, w as i32, h as i32);
+        self.surface.commit();
+        if let Some(old) = self.active.replace(slot) {
+            old.buffer.destroy();
+            old.pool.destroy();
+        }
+        let _ = self.conn.flush();
+        self.last_state = Some((w, h, focused));
+    }
+
+    fn build_slot(&mut self, w: u32, h: u32, focused: bool) -> Result<ShmSlot, std::io::Error> {
+        let stride = (w as usize) * 4;
+        let byte_len = stride * (h as usize);
+        let mut pixels = vec![0u8; byte_len];
+        render_input_pad(&mut pixels, w as usize, h as usize, focused);
+
+        self.seq = self.seq.wrapping_add(1);
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+        let path = dir.join(format!("schorl-native-input-{}-{}", std::process::id(), self.seq));
+        let mut file = File::options()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)?;
+        let _ = std::fs::remove_file(&path);
+        file.write_all(&pixels)?;
+        file.flush()?;
+
+        let qh = self.queue.handle();
+        let pool = self
+            .shm
+            .create_pool(file.as_fd(), byte_len as i32, &qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            w as i32,
+            h as i32,
+            stride as i32,
+            wl_shm::Format::Xrgb8888,
+            &qh,
+            (),
+        );
+        Ok(ShmSlot {
+            _file: file,
+            pool,
+            buffer,
+        })
+    }
+}
+
+impl Drop for WaylandShmPresenter {
+    fn drop(&mut self) {
+        if let Some(slot) = self.active.take() {
+            slot.buffer.destroy();
+            slot.pool.destroy();
+            let _ = self.conn.flush();
+        }
+    }
+}
+
+/// Paint a clean dark slate input-pad surface (XRGB8888 little-endian: `[B, G, R, 0xFF]`)
+/// with an active cyan top bar when focused so the owner can tell at a glance that
+/// physical keyboard/IME input is routed into Quest 3.
+fn render_input_pad(buf: &mut [u8], w: usize, h: usize, focused: bool) {
+    let bg: [u8; 4] = [0x22, 0x16, 0x10, 0xFF];
+    let grid: [u8; 4] = [0x2C, 0x1E, 0x17, 0xFF];
+    let accent: [u8; 4] = if focused {
+        [0xFF, 0xB6, 0x38, 0xFF] // vibrant cyan (#38B6FF)
+    } else {
+        [0x55, 0x41, 0x33, 0xFF] // muted slate (#334155)
+    };
+    let border: [u8; 4] = if focused {
+        [0xFF, 0xB6, 0x38, 0xFF]
+    } else {
+        [0x44, 0x30, 0x24, 0xFF]
+    };
+
+    for y in 0..h {
+        let row_off = y * w * 4;
+        let is_top_bar = y < 8;
+        let is_y_border = y < 2 || y + 2 >= h;
+        let is_y_grid = (y % 48) == 0;
+        for x in 0..w {
+            let px = if is_top_bar {
+                accent
+            } else if is_y_border || x < 2 || x + 2 >= w {
+                border
+            } else if is_y_grid || (x % 48) == 0 {
+                grid
+            } else {
+                bg
+            };
+            let off = row_off + x * 4;
+            buf[off..off + 4].copy_from_slice(&px);
+        }
     }
 }
