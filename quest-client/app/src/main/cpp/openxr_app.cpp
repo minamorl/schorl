@@ -91,6 +91,7 @@ uniform vec4  u_winUvRect[16];
 uniform vec3  u_pointerOrigin;
 uniform vec3  u_pointerDir;
 uniform int   u_pointerActive;
+uniform vec4  u_hostCursor;
 uniform sampler2D u_atlas;
 
 struct WinHit { bool hit; float t; int index; vec2 localUv; float edgeDist; };
@@ -132,6 +133,27 @@ vec3 sampleWindowColor(WinHit h, out bool isBezel) {
     return texture(u_atlas, uv).rgb;
 }
 
+vec3 compositeHostCursorFallback(vec3 baseCol, vec2 localUv, vec2 winSizeM, int winId) {
+    int curFlags = int(u_hostCursor.w + 0.5);
+    if ((curFlags & 1) == 0 || int(u_hostCursor.z + 0.5) != winId) return baseCol;
+    vec2 dM = (localUv - u_hostCursor.xy) * winSizeM;
+    if (dM.x < -0.008 || dM.x > 0.032 || dM.y < -0.008 || dM.y > 0.038) return baseCol;
+    vec2 q = dM / 0.028;
+    float dLeft = -q.x;
+    float dDiag = (q.x * 0.62 - q.y * 0.64) / 0.891067;
+    float dBot = dot(q - vec2(0.0, 0.90), normalize(vec2(0.28, 0.64)));
+    float dTri = max(dLeft, max(dDiag, dBot));
+    vec2 pa = q - vec2(0.24, 0.68);
+    vec2 ba = vec2(0.20, 0.40);
+    float dStem = length(pa - ba * clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0)) - 0.085;
+    float d = min(dTri, dStem);
+    float outM = 1.0 - smoothstep(0.085, 0.130, d);
+    float fillM = 1.0 - smoothstep(-0.015, 0.030, d);
+    vec3 fillCol = ((curFlags & 2) != 0) ? vec3(0.30, 0.95, 1.0) : vec3(0.98, 0.99, 1.0);
+    vec3 col = mix(baseCol, vec3(0.02, 0.03, 0.06), outM * 0.95);
+    return mix(col, fillCol, fillM);
+}
+
 void main() {
     vec4 farClip = u_invViewProj * vec4(v_ndc, 1.0, 1.0);
     vec3 ro = u_eyePos;
@@ -140,8 +162,9 @@ void main() {
     float h = clamp(rd.y, -1.0, 1.0);
     vec3 bg = mix(vec3(0.035, 0.052, 0.095), vec3(0.010, 0.014, 0.032), pow(max(h, 0.0), 0.55));
     float tFloor = 1e9;
-    if (rd.y < -1e-4 && ro.y > 0.0) {
-        float t = -ro.y / rd.y;
+    float floorY = min(0.0, ro.y - 1.15);
+    if (rd.y < -1e-4 && ro.y > floorY) {
+        float t = (floorY - ro.y) / rd.y;
         if (t > 0.0 && t < 120.0) {
             tFloor = t;
             vec3 p = ro + rd * t;
@@ -159,6 +182,10 @@ void main() {
     if (wh.hit && wh.t < tFloor) {
         bool isBezel = false;
         col = sampleWindowColor(wh, isBezel);
+        if (!isBezel) {
+            int winId = int(u_winSize[wh.index].w + 0.5);
+            col = compositeHostCursorFallback(col, wh.localUv, u_winSize[wh.index].xy, winId);
+        }
     }
     fragColor = vec4(col, 1.0);
 }
@@ -273,6 +300,7 @@ struct WindowGpuData {
     float invModel[16];
     float sizeAndFlags[4]; // width_m, height_m, flags, window_id
     float uvRect[4];       // u0, v0, u1, v1
+    float posDebug[3];
 };
 
 struct WorldUniforms {
@@ -288,6 +316,7 @@ struct WorldUniforms {
     GLint pointerOrigin = -1;
     GLint pointerDir = -1;
     GLint pointerActive = -1;
+    GLint hostCursor = -1;
     GLint atlas = -1;
 };
 
@@ -311,6 +340,11 @@ struct SharedState {
     int videoWidth = 3840;
     int videoHeight = 2160;
     bool videoSizeDirty = true;
+
+    int hostCursorWinId = 0;
+    float hostCursorU = 0.5f;
+    float hostCursorV = 0.5f;
+    int hostCursorFlags = 0;
 };
 
 JavaVM* g_vm = nullptr;
@@ -375,7 +409,7 @@ GLuint linkProgram(const char* vertSrc, const char* fragSrc, std::string& logOut
     return prog;
 }
 
-WorldUniforms resolveWorldUniforms(GLuint prog) {
+WorldUniforms resolveWorldUniforms(GLuint prog, const char* label) {
     WorldUniforms u;
     u.invViewProj   = glGetUniformLocation(prog, "u_invViewProj");
     u.eyePos        = glGetUniformLocation(prog, "u_eyePos");
@@ -383,37 +417,67 @@ WorldUniforms resolveWorldUniforms(GLuint prog) {
     u.eye           = glGetUniformLocation(prog, "u_eye");
     u.resolution    = glGetUniformLocation(prog, "u_resolution");
     u.windowCount   = glGetUniformLocation(prog, "u_windowCount");
-    u.winInvModel   = glGetUniformLocation(prog, "u_winInvModel");
-    u.winSize       = glGetUniformLocation(prog, "u_winSize");
-    u.winUvRect     = glGetUniformLocation(prog, "u_winUvRect");
+    GLint rawInv    = glGetUniformLocation(prog, "u_winInvModel");
+    GLint idxInv    = glGetUniformLocation(prog, "u_winInvModel[0]");
+    GLint rawSz     = glGetUniformLocation(prog, "u_winSize");
+    GLint idxSz     = glGetUniformLocation(prog, "u_winSize[0]");
+    GLint rawUv     = glGetUniformLocation(prog, "u_winUvRect");
+    GLint idxUv     = glGetUniformLocation(prog, "u_winUvRect[0]");
+    u.winInvModel   = (rawInv >= 0) ? rawInv : idxInv;
+    u.winSize       = (rawSz >= 0) ? rawSz : idxSz;
+    u.winUvRect     = (rawUv >= 0) ? rawUv : idxUv;
     u.pointerOrigin = glGetUniformLocation(prog, "u_pointerOrigin");
     u.pointerDir    = glGetUniformLocation(prog, "u_pointerDir");
     u.pointerActive = glGetUniformLocation(prog, "u_pointerActive");
+    u.hostCursor    = glGetUniformLocation(prog, "u_hostCursor");
     u.atlas         = glGetUniformLocation(prog, "u_atlas");
+    LOGI("Uniforms[%s]: invVP=%d eye=%d winCnt=%d winInv=(%d/%d->%d) winSz=(%d/%d->%d) winUv=(%d/%d->%d) cursor=%d atlas=%d",
+         label, u.invViewProj, u.eyePos, u.windowCount,
+         rawInv, idxInv, u.winInvModel,
+         rawSz, idxSz, u.winSize,
+         rawUv, idxUv, u.winUvRect,
+         u.hostCursor, u.atlas);
     return u;
 }
 
-void allocateAtlasTexture(GLuint tex, GLuint fbo, int w, int h, bool isSrgb, float maxAniso) {
-    glBindTexture(GL_TEXTURE_2D, tex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    if (maxAniso > 1.0f) {
-        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, std::min(16.0f, maxAniso));
+bool allocateAtlasTexture(GLuint tex, GLuint fbo, int w, int h, bool wantSrgb, float maxAniso) {
+    auto tryAlloc = [&](bool useSrgb) -> bool {
+        while (glGetError() != GL_NO_ERROR) {}
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        if (maxAniso > 1.0f) {
+            glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, std::min(16.0f, maxAniso));
+        }
+        glTexImage2D(
+            GL_TEXTURE_2D, 0,
+            useSrgb ? GL_SRGB8_ALPHA8 : GL_RGBA8,
+            w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr
+        );
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        GLenum fboStatus = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glGenerateMipmap(GL_TEXTURE_2D);
+        GLenum err = glGetError();
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        LOGI("Atlas alloc %dx%d srgb=%d fboStatus=0x%x glErr=0x%x",
+             w, h, useSrgb ? 1 : 0, static_cast<unsigned>(fboStatus), static_cast<unsigned>(err));
+        return (fboStatus == GL_FRAMEBUFFER_COMPLETE) && (err == GL_NO_ERROR);
+    };
+
+    if (wantSrgb && tryAlloc(true)) {
+        return true;
     }
-    glTexImage2D(
-        GL_TEXTURE_2D, 0,
-        isSrgb ? GL_SRGB8_ALPHA8 : GL_RGBA8,
-        w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr
-    );
-    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
-    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
-    glGenerateMipmap(GL_TEXTURE_2D);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glBindTexture(GL_TEXTURE_2D, 0);
+    if (wantSrgb) {
+        LOGW("GL_SRGB8_ALPHA8 atlas FBO/mipmap failed; falling back to GL_RGBA8");
+    }
+    tryAlloc(false);
+    return false;
 }
 
 void renderLoop() {
@@ -725,7 +789,7 @@ void renderLoop() {
     glGenTextures(1, &atlasTex);
     glGenFramebuffers(1, &atlasFbo);
     int curAtlasW = 3840, curAtlasH = 2160;
-    allocateAtlasTexture(atlasTex, atlasFbo, curAtlasW, curAtlasH, swapchainIsSrgb, maxAniso);
+    bool atlasIsSrgb = allocateAtlasTexture(atlasTex, atlasFbo, curAtlasW, curAtlasH, swapchainIsSrgb, maxAniso);
 
     std::string blitLog;
     GLuint blitProg = linkProgram(kFullscreenVertSrc, kAtlasBlitFragSrc, blitLog);
@@ -737,7 +801,7 @@ void renderLoop() {
     std::string worldLog;
     GLuint worldProg = linkProgram(kFullscreenVertSrc, kFallbackWorldFragSrc, worldLog);
     if (!worldProg) LOGE("Fallback world shader failed: %s", worldLog.c_str());
-    WorldUniforms wu = resolveWorldUniforms(worldProg);
+    WorldUniforms wu = resolveWorldUniforms(worldProg, "fallback");
     int activeShaderId = 0;
 
     // Hand the OES texture ID to Kotlin so SurfaceTexture + MediaCodec can bind to it
@@ -751,6 +815,11 @@ void renderLoop() {
     auto tTelemetry = tStart;
     int presentedFrames = 0;
     double accumFrameMs = 0.0;
+    uint64_t atlasBlitCount = 0;
+    int diagLogCountdown = 3;
+    bool diagReadEyeCenter = false;
+    float lastHeadPos[3] = {0, 0, 0};
+    float lastHeadFwd[3] = {0, 0, -1};
     auto tLastCtrl = tStart;
     auto tLastHeadPose = tStart - std::chrono::seconds(5);
     bool handHasPrev[2] = {false, false};
@@ -806,7 +875,7 @@ void renderLoop() {
                 curAtlasW = std::max(16, g_shared.videoWidth);
                 curAtlasH = std::max(16, g_shared.videoHeight);
                 g_shared.videoSizeDirty = false;
-                allocateAtlasTexture(atlasTex, atlasFbo, curAtlasW, curAtlasH, swapchainIsSrgb, maxAniso);
+                atlasIsSrgb = allocateAtlasTexture(atlasTex, atlasFbo, curAtlasW, curAtlasH, swapchainIsSrgb, maxAniso);
             }
         }
         if (hasNewShader) {
@@ -815,7 +884,7 @@ void renderLoop() {
             if (nextProg != 0) {
                 if (worldProg) glDeleteProgram(worldProg);
                 worldProg = nextProg;
-                wu = resolveWorldUniforms(worldProg);
+                wu = resolveWorldUniforms(worldProg, "host");
                 activeShaderId = nextShaderId;
                 jstring jlog = env->NewStringUTF(compileLog.c_str());
                 env->CallVoidMethod(g_activity, midShaderStatus, nextShaderId, JNI_TRUE, jlog);
@@ -952,7 +1021,7 @@ void renderLoop() {
             glBindTexture(GL_TEXTURE_EXTERNAL_OES, oesTex);
             glUniform1i(blitU_oes, 0);
             glUniformMatrix4fv(blitU_stMat, 1, GL_FALSE, stMat);
-            glUniform1i(blitU_decodeSrgb, swapchainIsSrgb ? 1 : 0);
+            glUniform1i(blitU_decodeSrgb, (swapchainIsSrgb && atlasIsSrgb) ? 1 : 0);
             glBindVertexArray(emptyVao);
             glDrawArrays(GL_TRIANGLES, 0, 3);
             glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
@@ -961,6 +1030,20 @@ void renderLoop() {
             glBindTexture(GL_TEXTURE_2D, atlasTex);
             glGenerateMipmap(GL_TEXTURE_2D);
             glBindTexture(GL_TEXTURE_2D, 0);
+            atlasBlitCount++;
+            if (atlasBlitCount <= 3) {
+                uint8_t apx0[4] = {0, 0, 0, 0};
+                uint8_t apx1[4] = {0, 0, 0, 0};
+                glBindFramebuffer(GL_FRAMEBUFFER, atlasFbo);
+                glReadPixels(120, 120, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, apx0);
+                glReadPixels(curAtlasW / 2 + 120, 120, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, apx1);
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                GLenum blitErr = glGetError();
+                LOGI("Atlas blit #%llu (%dx%d, glErr=0x%x) slot0=(%u,%u,%u) slot1=(%u,%u,%u)",
+                     static_cast<unsigned long long>(atlasBlitCount), curAtlasW, curAtlasH,
+                     static_cast<unsigned>(blitErr),
+                     apx0[0], apx0[1], apx0[2], apx1[0], apx1[1], apx1[2]);
+            }
         }
 
         std::vector<XrCompositionLayerProjectionView> projViews;
@@ -983,12 +1066,10 @@ void renderLoop() {
                 (viewState.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) &&
                 (viewState.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT)) {
 
-                // Periodically push head center pose (~10 Hz) so host places & recenters
-                // windows accurately at real eye height and horizontal heading.
+                // Periodically push head center pose (~10 Hz) ONLY while FOCUSED
+                // so desk-resting/pre-mount frames never lock panels away from the user.
                 auto nowHead = std::chrono::steady_clock::now();
-                if (locatedCount >= 1 &&
-                    std::chrono::duration<double, std::milli>(nowHead - tLastHeadPose).count() >= 100.0) {
-                    tLastHeadPose = nowHead;
+                if (locatedCount >= 1) {
                     float hx = views[0].pose.position.x;
                     float hy = views[0].pose.position.y;
                     float hz = views[0].pose.position.z;
@@ -997,21 +1078,31 @@ void renderLoop() {
                         hy = 0.5f * (hy + views[1].pose.position.y);
                         hz = 0.5f * (hz + views[1].pose.position.z);
                     }
-                    env->CallVoidMethod(
-                        g_activity, midHeadPose,
-                        hx, hy, hz,
-                        views[0].pose.orientation.x,
-                        views[0].pose.orientation.y,
-                        views[0].pose.orientation.z,
-                        views[0].pose.orientation.w
-                    );
+                    lastHeadPos[0] = hx; lastHeadPos[1] = hy; lastHeadPos[2] = hz;
+                    quat_forward_neg_z(views[0].pose.orientation,
+                                       lastHeadFwd[0], lastHeadFwd[1], lastHeadFwd[2]);
+                    if (sessionState == XR_SESSION_STATE_FOCUSED &&
+                        std::chrono::duration<double, std::milli>(nowHead - tLastHeadPose).count() >= 100.0) {
+                        tLastHeadPose = nowHead;
+                        env->CallVoidMethod(
+                            g_activity, midHeadPose,
+                            hx, hy, hz,
+                            views[0].pose.orientation.x,
+                            views[0].pose.orientation.y,
+                            views[0].pose.orientation.z,
+                            views[0].pose.orientation.w
+                        );
+                    }
                 }
 
-                // Snapshot current 3D window layout
+                // Snapshot current 3D window layout & host cursor
                 int winCount = 0;
                 float winInvModels[MAX_WINDOWS * 16];
                 float winSizes[MAX_WINDOWS * 4];
                 float winUvs[MAX_WINDOWS * 4];
+                int curWinId = 0;
+                float curU = 0.5f, curV = 0.5f;
+                int curFlags = 0;
                 {
                     std::lock_guard<std::mutex> lk(g_shared.mutex);
                     winCount = std::min(g_shared.windowCount, MAX_WINDOWS);
@@ -1020,6 +1111,10 @@ void renderLoop() {
                         std::memcpy(&winSizes[i * 4], g_shared.windows[i].sizeAndFlags, sizeof(float) * 4);
                         std::memcpy(&winUvs[i * 4], g_shared.windows[i].uvRect, sizeof(float) * 4);
                     }
+                    curWinId = g_shared.hostCursorWinId;
+                    curU = g_shared.hostCursorU;
+                    curV = g_shared.hostCursorV;
+                    curFlags = g_shared.hostCursorFlags;
                 }
 
                 const float elapsedSec = std::chrono::duration<float>(
@@ -1043,6 +1138,9 @@ void renderLoop() {
                 if (wu.pointerOrigin >= 0) glUniform3fv(wu.pointerOrigin, 1, ptrOrigin);
                 if (wu.pointerDir >= 0) glUniform3fv(wu.pointerDir, 1, ptrDir);
                 if (wu.pointerActive >= 0) glUniform1i(wu.pointerActive, ptrActive);
+                if (wu.hostCursor >= 0) {
+                    glUniform4f(wu.hostCursor, curU, curV, static_cast<float>(curWinId), static_cast<float>(curFlags));
+                }
                 glBindVertexArray(emptyVao);
 
                 for (uint32_t i = 0; i < locatedCount; ++i) {
@@ -1075,6 +1173,16 @@ void renderLoop() {
                     if (wu.resolution >= 0) glUniform2f(wu.resolution, static_cast<float>(eyes[i].width), static_cast<float>(eyes[i].height));
 
                     glDrawArrays(GL_TRIANGLES, 0, 3);
+                    if (i == 0 && diagReadEyeCenter) {
+                        uint8_t px[4] = {0, 0, 0, 0};
+                        glReadPixels(eyes[i].width / 2, eyes[i].height / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+                        // Also sample 4px down-right from center (right on top of cursor body when cursor=(0.5,0.5))
+                        uint8_t pxCur[4] = {0, 0, 0, 0};
+                        glReadPixels(eyes[i].width / 2 + 4, eyes[i].height / 2 - 8, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pxCur);
+                        LOGI("Eye0 center RGBA=(%u,%u,%u,%u) nearCur RGBA=(%u,%u,%u,%u)",
+                             px[0], px[1], px[2], px[3], pxCur[0], pxCur[1], pxCur[2], pxCur[3]);
+                        diagReadEyeCenter = false;
+                    }
                     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
                     XrSwapchainImageReleaseInfo rel{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
@@ -1114,6 +1222,30 @@ void renderLoop() {
             float dispFps = static_cast<float>(presentedFrames / telDt);
             float avgMs = presentedFrames > 0 ? static_cast<float>(accumFrameMs / presentedFrames) : 0.0f;
             env->CallVoidMethod(g_activity, midTelemetry, dispFps, avgMs, activeShaderId);
+            if (diagLogCountdown > 0 && presentedFrames > 0) {
+                diagLogCountdown--;
+                diagReadEyeCenter = true;
+                int wc = 0, cWin = 0, cFlg = 0;
+                float w0p[3] = {0, 0, 0}, cU = 0, cV = 0;
+                {
+                    std::lock_guard<std::mutex> lk(g_shared.mutex);
+                    wc = g_shared.windowCount;
+                    if (wc > 0) {
+                        std::memcpy(w0p, g_shared.windows[0].posDebug, sizeof(w0p));
+                    }
+                    cWin = g_shared.hostCursorWinId;
+                    cU = g_shared.hostCursorU;
+                    cV = g_shared.hostCursorV;
+                    cFlg = g_shared.hostCursorFlags;
+                }
+                GLenum curErr = glGetError();
+                LOGI("Render diag: fps=%.1f ms=%.2f state=%d winCount=%d atlasBlits=%llu glErr=0x%x head=(%.2f,%.2f,%.2f) fwd=(%.2f,%.2f,%.2f) win0=(%.2f,%.2f,%.2f) cursor=(w=%d,%.2f,%.2f,f=%d)",
+                     dispFps, avgMs, static_cast<int>(sessionState), wc,
+                     static_cast<unsigned long long>(atlasBlitCount), static_cast<unsigned>(curErr),
+                     lastHeadPos[0], lastHeadPos[1], lastHeadPos[2],
+                     lastHeadFwd[0], lastHeadFwd[1], lastHeadFwd[2],
+                     w0p[0], w0p[1], w0p[2], cWin, cU, cV, cFlg);
+            }
             presentedFrames = 0;
             accumFrameMs = 0.0;
             tTelemetry = tFrameEnd;
@@ -1191,9 +1323,13 @@ Java_dev_minamorl_schorl_quest_MainActivity_nativeUpdateSceneLayout(
         env->GetIntArrayRegion(intData, 0, n * 2, ints.data());
     }
     std::lock_guard<std::mutex> lk(g_shared.mutex);
+    int prevCount = g_shared.windowCount;
     g_shared.windowCount = n;
     for (int i = 0; i < n; ++i) {
         const float* f = &floats[static_cast<size_t>(i) * 13];
+        g_shared.windows[i].posDebug[0] = f[0];
+        g_shared.windows[i].posDebug[1] = f[1];
+        g_shared.windows[i].posDebug[2] = f[2];
         mat4_inv_pose(f[0], f[1], f[2], f[3], f[4], f[5], f[6], g_shared.windows[i].invModel);
         g_shared.windows[i].sizeAndFlags[0] = f[7];
         g_shared.windows[i].sizeAndFlags[1] = f[8];
@@ -1204,6 +1340,25 @@ Java_dev_minamorl_schorl_quest_MainActivity_nativeUpdateSceneLayout(
         g_shared.windows[i].uvRect[2] = f[11];
         g_shared.windows[i].uvRect[3] = f[12];
     }
+    if (n != prevCount || n > 0) {
+        if (n > 0) {
+            LOGI("SceneLayout: count=%d win0 id=%d pos=(%.2f,%.2f,%.2f) size=(%.2f,%.2f) flags=%d uv=(%.3f,%.3f,%.3f,%.3f)",
+                 n, ints[1], floats[0], floats[1], floats[2], floats[7], floats[8], ints[0],
+                 floats[9], floats[10], floats[11], floats[12]);
+        } else {
+            LOGI("SceneLayout: count=0");
+        }
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_dev_minamorl_schorl_quest_MainActivity_nativeUpdateHostCursor(
+    JNIEnv*, jobject, jint windowId, jfloat u, jfloat v, jint flags) {
+    std::lock_guard<std::mutex> lk(g_shared.mutex);
+    g_shared.hostCursorWinId = static_cast<int>(windowId);
+    g_shared.hostCursorU = static_cast<float>(u);
+    g_shared.hostCursorV = static_cast<float>(v);
+    g_shared.hostCursorFlags = static_cast<int>(flags);
 }
 
 JNIEXPORT void JNICALL

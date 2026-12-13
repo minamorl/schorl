@@ -23,6 +23,8 @@ pub const MSG_VIDEO_FRAME: u8 = 0x01;
 pub const MSG_SCENE_LAYOUT: u8 = 0x02;
 /// Host -> Quest: Live hot-swappable GLSL ES 3.20 fragment shader source.
 pub const MSG_SHADER_SOURCE: u8 = 0x03;
+/// Host -> Quest: Low-latency host mouse cursor overlay on a focused VR window.
+pub const MSG_HOST_CURSOR: u8 = 0x04;
 
 /// Quest -> Host: Controller aim ray, buttons, thumbstick, and aim quaternion.
 pub const MSG_CONTROLLER_STATE: u8 = 0x81;
@@ -47,6 +49,11 @@ pub const WIN_FLAG_FOCUSED: u32 = 1 << 0;
 pub const WIN_FLAG_MAPPED: u32 = 1 << 1;
 /// Window is currently grabbed by a Quest controller.
 pub const WIN_FLAG_GRABBED: u32 = 1 << 2;
+
+/// Host cursor flags bitmask in [`MSG_HOST_CURSOR`].
+pub const CURSOR_FLAG_ACTIVE: u32 = 1 << 0;
+/// Host left mouse button is currently pressed.
+pub const CURSOR_FLAG_PRESSED: u32 = 1 << 1;
 
 /// Controller button bitmask in [`ControllerStatePacket`].
 pub const BTN_TRIGGER: u8 = 1 << 0;
@@ -221,6 +228,22 @@ pub fn write_shader_source(writer: &mut impl Write, shader_id: u32, glsl_source:
     write_packet(writer, MSG_SHADER_SOURCE, 0, &payload)
 }
 
+/// Encode and write a `0x04 HOST_CURSOR` packet (16-byte payload).
+pub fn write_host_cursor(
+    writer: &mut impl Write,
+    window_id: u32,
+    u: f32,
+    v: f32,
+    flags: u32,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(16);
+    payload.extend_from_slice(&window_id.to_be_bytes());
+    payload.extend_from_slice(&u.to_be_bytes());
+    payload.extend_from_slice(&v.to_be_bytes());
+    payload.extend_from_slice(&flags.to_be_bytes());
+    write_packet(writer, MSG_HOST_CURSOR, 0, &payload)
+}
+
 /// Read one framed packet from Quest 3 and decode it into [`ClientMessage`].
 pub fn read_client_message(reader: &mut impl Read) -> io::Result<Option<ClientMessage>> {
     let mut header = [0u8; 12];
@@ -362,6 +385,13 @@ mod tests {
         assert_eq!(&sbuf[0..4], b"SCNL");
         assert_eq!(sbuf[4], MSG_SHADER_SOURCE);
         assert_eq!(sbuf.len(), 12 + 8 + 13);
+
+        let mut cbuf = Vec::new();
+        write_host_cursor(&mut cbuf, 2, 0.25, 0.75, CURSOR_FLAG_ACTIVE | CURSOR_FLAG_PRESSED)
+            .expect("write cursor");
+        assert_eq!(&cbuf[0..4], b"SCNL");
+        assert_eq!(cbuf[4], MSG_HOST_CURSOR);
+        assert_eq!(cbuf.len(), 12 + 16);
     }
 
     #[test]

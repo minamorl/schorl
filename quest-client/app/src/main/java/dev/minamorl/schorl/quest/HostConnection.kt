@@ -20,6 +20,7 @@ class HostConnection(
     private val onVideoFrame: (SchorlProtocol.VideoFrameMsg) -> Unit,
     private val onSceneLayout: (SchorlProtocol.SceneLayoutMsg) -> Unit,
     private val onShaderSource: (SchorlProtocol.ShaderSourceMsg) -> Unit,
+    private val onHostCursor: (SchorlProtocol.HostCursorMsg) -> Unit,
     private val onDisconnected: () -> Unit
 ) {
     private val running = AtomicBoolean(false)
@@ -116,6 +117,7 @@ class HostConnection(
                         is SchorlProtocol.HostMessage.Video -> onVideoFrame(msg.msg)
                         is SchorlProtocol.HostMessage.Layout -> onSceneLayout(msg.msg)
                         is SchorlProtocol.HostMessage.Shader -> onShaderSource(msg.msg)
+                        is SchorlProtocol.HostMessage.Cursor -> onHostCursor(msg.msg)
                     }
                 }
             } catch (e: Exception) {

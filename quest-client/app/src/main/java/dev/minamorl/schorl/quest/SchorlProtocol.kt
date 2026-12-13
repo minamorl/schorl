@@ -14,6 +14,7 @@ object SchorlProtocol {
     const val MSG_VIDEO_FRAME = 0x01
     const val MSG_SCENE_LAYOUT = 0x02
     const val MSG_SHADER_SOURCE = 0x03
+    const val MSG_HOST_CURSOR = 0x04
 
     // Quest -> Host
     const val MSG_CONTROLLER_STATE = 0x81
@@ -45,10 +46,18 @@ object SchorlProtocol {
         val glslSource: String
     )
 
+    data class HostCursorMsg(
+        val windowId: Int,
+        val u: Float,
+        val v: Float,
+        val flags: Int
+    )
+
     sealed interface HostMessage {
         data class Video(val msg: VideoFrameMsg) : HostMessage
         data class Layout(val msg: SceneLayoutMsg) : HostMessage
         data class Shader(val msg: ShaderSourceMsg) : HostMessage
+        data class Cursor(val msg: HostCursorMsg) : HostMessage
     }
 
     fun readHostMessage(input: DataInputStream): HostMessage {
@@ -117,6 +126,15 @@ object SchorlProtocol {
                 val format = bb.get().toInt() and 0xFF
                 val glsl = String(payload, 8, payloadLen - 8, Charsets.UTF_8)
                 HostMessage.Shader(ShaderSourceMsg(shaderId, format, glsl))
+            }
+
+            MSG_HOST_CURSOR -> {
+                require(payloadLen >= 16) { "HOST_CURSOR too short: $payloadLen" }
+                val windowId = bb.int
+                val u = bb.float
+                val v = bb.float
+                val flags = bb.int
+                HostMessage.Cursor(HostCursorMsg(windowId, u, v, flags))
             }
 
             else -> throw IllegalArgumentException("Unknown host msg_type 0x${msgType.toString(16)}")

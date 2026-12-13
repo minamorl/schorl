@@ -34,10 +34,10 @@ use schorl::native_encoder::{
 };
 use schorl::native_input::{NativeHostInput, NativeHostInputEvent};
 use schorl::native_protocol::{
-    BTN_GRIP, BTN_PRIMARY, BTN_SECONDARY, BTN_TRIGGER, ClientMessage, ControllerStatePacket,
-    DEFAULT_PORT, HeadPosePacket, SceneWindowEntry, WIN_FLAG_FOCUSED, WIN_FLAG_GRABBED,
-    WIN_FLAG_MAPPED, read_client_message, write_scene_layout, write_shader_source,
-    write_video_frame,
+    BTN_GRIP, BTN_PRIMARY, BTN_SECONDARY, BTN_TRIGGER, CURSOR_FLAG_ACTIVE, CURSOR_FLAG_PRESSED,
+    ClientMessage, ControllerStatePacket, DEFAULT_PORT, HeadPosePacket, SceneWindowEntry,
+    WIN_FLAG_FOCUSED, WIN_FLAG_GRABBED, WIN_FLAG_MAPPED, read_client_message, write_host_cursor,
+    write_scene_layout, write_shader_source, write_video_frame,
 };
 use schorl::pixels::{ClientBuffer, relay};
 use schorl::StdoutJsonLogSink;
@@ -284,7 +284,7 @@ fn forward_yaw_from_quat(q: [f32; 4]) -> f32 {
 fn arc_pose_around(anchor: HeadAnchor, slot_index: usize, window_width_m: f32) -> (Vec3, Quat) {
     let radius = DEFAULT_ARC_RADIUS_M;
     let step_rad = (2.0 * ((window_width_m * 0.5 + WINDOW_ARC_GAP_M * 0.5) / radius).atan())
-        .clamp(38.0f32.to_radians(), 64.0f32.to_radians());
+        .clamp(34.0f32.to_radians(), 54.0f32.to_radians());
 
     let rel_yaw = if slot_index == 0 {
         0.0
@@ -299,7 +299,7 @@ fn arc_pose_around(anchor: HeadAnchor, slot_index: usize, window_width_m: f32) -
     let yaw = anchor.forward_yaw + rel_yaw;
     let pos = Vec3::new(
         anchor.pos.x + radius * yaw.sin(),
-        anchor.pos.y.clamp(0.75, 2.05),
+        anchor.pos.y.clamp(0.40, 2.40),
         anchor.pos.z - radius * yaw.cos(),
     );
     // Rotate window local +Z toward user at `anchor.pos`.
@@ -538,6 +538,15 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
     let mut head_anchor = HeadAnchor::default();
     let mut has_head_pose = false;
     let mut initial_head_centered = false;
+    let mut last_head_pose_at: Option<Instant> = None;
+    let mut last_centered_anchor: Option<HeadAnchor> = None;
+    let mut settle_recenter_at: Option<Instant> = None;
+    let mut settle_recenter_count: u8 = 0;
+    let mut host_cursor_uv: [f32; 2] = [0.5, 0.5];
+    let mut host_cursor_pressed = false;
+    let mut cursor_dirty = true;
+    let mut cursor_urgent = false;
+    let mut last_cursor_send = Instant::now() - Duration::from_secs(1);
     let mut prev_buttons: [u8; 2] = [0; 2];
     let mut last_ctrl_dir: [Option<Vec3>; 2] = [None, None];
     let mut last_host_input_at = Instant::now() - Duration::from_secs(10);
@@ -592,6 +601,8 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                         let _ = compositor.state_mut().press_key(keycode, state, time_ms);
                     }
                     NativeHostInputEvent::Motion { x, y } => {
+                        host_cursor_uv = [(x as f32).clamp(0.0, 1.0), (y as f32).clamp(0.0, 1.0)];
+                        cursor_dirty = true;
                         if let Some(fid) = focused_window.as_ref() {
                             let (pw, ph) = atlas.cached_size(fid).unwrap_or((
                                 cfg.window_size.0 as u32,
@@ -607,6 +618,11 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     NativeHostInputEvent::Button { button, state } => {
+                        if button == PointerButton::Left {
+                            host_cursor_pressed = state == ButtonState::Pressed;
+                            cursor_dirty = true;
+                            cursor_urgent = true;
+                        }
                         let _ = compositor.state_mut().press_button(button, state, time_ms);
                     }
                     NativeHostInputEvent::Scroll {
@@ -649,6 +665,8 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                             let _ = compositor.state_mut().focus_keyboard_on(Some(&next));
                             layout_dirty = true;
                             title_dirty = true;
+                            cursor_dirty = true;
+                            cursor_urgent = true;
                         }
                     }
                     NativeHostInputEvent::FocusPrevWindow => {
@@ -663,6 +681,8 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                             let _ = compositor.state_mut().focus_keyboard_on(Some(&prev));
                             layout_dirty = true;
                             title_dirty = true;
+                            cursor_dirty = true;
+                            cursor_urgent = true;
                         }
                     }
                     NativeHostInputEvent::ToggleZoomFocused => {
@@ -698,14 +718,26 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     NativeHostInputEvent::RecenterWindows => {
                         zoom_saved = None;
+                        settle_recenter_at = None;
                         recenter_all_windows(
                             head_anchor,
                             &active_ids_pre,
                             &mut windows,
                             &mut compositor,
                         );
+                        last_centered_anchor = Some(head_anchor);
                         layout_dirty = true;
                         title_dirty = true;
+                        cursor_dirty = true;
+                        cursor_urgent = true;
+                        eprintln!(
+                            "[schorl-native] hotkey F10 recentered {} windows (pos=({:.2},{:.2},{:.2}), yaw={:.0} deg)",
+                            active_ids_pre.len(),
+                            head_anchor.pos.x,
+                            head_anchor.pos.y,
+                            head_anchor.pos.z,
+                            head_anchor.forward_yaw.to_degrees()
+                        );
                     }
                     NativeHostInputEvent::SpawnTerminal => {
                         let cmd = vec!["foot".to_owned()];
@@ -799,6 +831,8 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                 let _ = compositor.state_mut().focus_keyboard_on(Some(id));
                 layout_dirty = true;
                 title_dirty = true;
+                cursor_dirty = true;
+                cursor_urgent = true;
                 eprintln!(
                     "[schorl-native] mapped Wayland window #{num_id} ({}) slot={slot_idx}",
                     id.as_str()
@@ -894,8 +928,12 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                         if init_ok {
                             client = Some(connected);
                             layout_dirty = true;
+                            cursor_dirty = true;
+                            cursor_urgent = true;
                             needs_keyframe = true;
                             initial_head_centered = false;
+                            last_head_pose_at = None;
+                            settle_recenter_at = None;
                             atlas.mark_dirty();
                         }
                     }
@@ -963,12 +1001,16 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
         }
 
         if let Some(hp) = head_event {
+            let now = Instant::now();
+            let resumed_after_gap = last_head_pose_at
+                .is_none_or(|prev| now.duration_since(prev) >= Duration::from_millis(1500));
+            last_head_pose_at = Some(now);
             head_anchor = HeadAnchor {
                 pos: Vec3::new(hp.pos[0], hp.pos[1], hp.pos[2]),
                 forward_yaw: forward_yaw_from_quat(hp.quat),
             };
             has_head_pose = true;
-            if !initial_head_centered && !active_ids.is_empty() {
+            if (!initial_head_centered || resumed_after_gap) && !active_ids.is_empty() {
                 if let Some(primary) =
                     recenter_all_windows(head_anchor, &active_ids, &mut windows, &mut compositor)
                 {
@@ -977,13 +1019,59 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                     title_dirty = true;
                 }
                 initial_head_centered = true;
+                last_centered_anchor = Some(head_anchor);
+                settle_recenter_at = Some(now + Duration::from_millis(650));
+                settle_recenter_count = 0;
                 layout_dirty = true;
+                cursor_dirty = true;
+                cursor_urgent = true;
                 eprintln!(
-                    "[schorl-native] auto-centered {} windows in front of Quest 3 head (y={:.2}m, yaw={:.0} deg)",
+                    "[schorl-native] auto-centered {} windows in front of Quest 3 head ({}, pos=({:.2},{:.2},{:.2}), yaw={:.0} deg)",
                     active_ids.len(),
+                    if resumed_after_gap { "mount/resume" } else { "initial" },
+                    head_anchor.pos.x,
                     head_anchor.pos.y,
+                    head_anchor.pos.z,
                     head_anchor.forward_yaw.to_degrees()
                 );
+            }
+        }
+
+        if let Some(due) = settle_recenter_at
+            && Instant::now() >= due
+            && has_head_pose
+            && !active_ids.is_empty()
+        {
+            let drifted = last_centered_anchor.is_none_or(|prev| {
+                let dp = head_anchor.pos.sub(prev.pos).length();
+                let mut dyaw = (head_anchor.forward_yaw - prev.forward_yaw).abs();
+                if dyaw > std::f32::consts::PI {
+                    dyaw = std::f32::consts::TAU - dyaw;
+                }
+                dp > 0.08 || dyaw > 10.0f32.to_radians()
+            });
+            if drifted {
+                recenter_all_windows(head_anchor, &active_ids, &mut windows, &mut compositor);
+                last_centered_anchor = Some(head_anchor);
+                layout_dirty = true;
+                cursor_dirty = true;
+                cursor_urgent = true;
+                eprintln!(
+                    "[schorl-native] settle-recentered {} windows (pos=({:.2},{:.2},{:.2}), yaw={:.0} deg)",
+                    active_ids.len(),
+                    head_anchor.pos.x,
+                    head_anchor.pos.y,
+                    head_anchor.pos.z,
+                    head_anchor.forward_yaw.to_degrees()
+                );
+                if settle_recenter_count < 2 {
+                    settle_recenter_count += 1;
+                    settle_recenter_at = Some(Instant::now() + Duration::from_millis(650));
+                } else {
+                    settle_recenter_at = None;
+                }
+            } else {
+                settle_recenter_at = None;
             }
         }
 
@@ -1007,6 +1095,8 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
             ) {
                 layout_dirty = true;
                 title_dirty = true;
+                cursor_dirty = true;
+                cursor_urgent = true;
             }
         }
 
@@ -1026,6 +1116,38 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                 client = None;
             } else {
                 layout_dirty = false;
+            }
+        }
+
+        // 7b. Push HOST_CURSOR at up to 120 Hz (zero video-encode delay!)
+        if cursor_dirty
+            && (cursor_urgent || last_cursor_send.elapsed() >= Duration::from_millis(8))
+            && let Some(c) = client.as_mut()
+        {
+            let win_num_id = focused_window
+                .as_ref()
+                .and_then(|fid| windows.get(fid).map(|w| w.numeric_id))
+                .unwrap_or(0);
+            let mut cflags = 0u32;
+            if win_num_id != 0 {
+                cflags |= CURSOR_FLAG_ACTIVE;
+            }
+            if host_cursor_pressed {
+                cflags |= CURSOR_FLAG_PRESSED;
+            }
+            if let Err(e) = write_host_cursor(
+                &mut c.writer,
+                win_num_id,
+                host_cursor_uv[0],
+                host_cursor_uv[1],
+                cflags,
+            ) {
+                eprintln!("[schorl-native] cursor write failed: {e}");
+                client = None;
+            } else {
+                cursor_dirty = false;
+                cursor_urgent = false;
+                last_cursor_send = Instant::now();
             }
         }
 

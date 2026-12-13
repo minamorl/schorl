@@ -22,7 +22,8 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class AtlasVideoDecoder(
     private val onSizeChanged: (width: Int, height: Int) -> Unit,
-    private val onRequestKeyframe: () -> Unit
+    private val onRequestKeyframe: () -> Unit,
+    private val onFrameRendered: () -> Unit = {}
 ) {
     private val handlerThread = HandlerThread("schorl-mediacodec").apply { start() }
     private val handler = Handler(handlerThread.looper)
@@ -170,6 +171,7 @@ class AtlasVideoDecoder(
                     try {
                         mc.releaseOutputBuffer(index, true)
                         decodedCounter.incrementAndGet()
+                        onFrameRendered()
                     } catch (e: Exception) {
                         Log.e(TAG, "releaseOutputBuffer failed", e)
                         releaseCodecLocked()

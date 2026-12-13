@@ -27,6 +27,7 @@ uniform vec4  u_winUvRect[16];
 uniform vec3  u_pointerOrigin;
 uniform vec3  u_pointerDir;
 uniform int   u_pointerActive;
+uniform vec4  u_hostCursor;
 
 uniform sampler2D u_atlas;
 
@@ -55,7 +56,7 @@ WinHit traceWindows(vec3 ro, vec3 rd) {
         if (t <= 0.02 || t >= best.t) continue;
         vec2 p = lro.xy + lrd.xy * t;
         vec2 d = abs(p) - u_winSize[i].xy * 0.5;
-        if (d.x <= 0.004 && d.y <= 0.004) {
+        if (d.x <= 0.008 && d.y <= 0.008) {
             best.hit = true;
             best.t = t;
             best.index = i;
@@ -140,8 +141,8 @@ void main() {
     } else if (wh.hit) {
         if (wh.edgeDist > 0.0) {
             int flags = int(u_winSize[wh.index].z + 0.5);
-            col = ((flags & 4) != 0) ? vec3(0.25, 0.95, 0.85)
-                : ((flags & 1) != 0) ? vec3(0.42, 0.68, 1.0) : vec3(0.16, 0.20, 0.30);
+            col = ((flags & 4) != 0) ? vec3(0.25, 0.98, 0.85)
+                : ((flags & 1) != 0) ? vec3(0.24, 0.78, 1.0) : vec3(0.16, 0.20, 0.30);
         } else {
             vec4 rect = u_winUvRect[wh.index];
             vec2 uv = mix(rect.xy, rect.zw, clamp(wh.localUv, 0.0, 1.0));
@@ -154,6 +155,28 @@ void main() {
             vec3 mn = min(c, min(min(n, s), min(e, w)));
             vec3 mx = max(c, max(max(n, s), max(e, w)));
             col = clamp(c + (c - (n + s + e + w) * 0.25) * 0.35, mn * 0.92, mx * 1.04);
+
+            int curFlags = int(u_hostCursor.w + 0.5);
+            int winId = int(u_winSize[wh.index].w + 0.5);
+            if ((curFlags & 1) != 0 && int(u_hostCursor.z + 0.5) == winId) {
+                vec2 dM = (wh.localUv - u_hostCursor.xy) * u_winSize[wh.index].xy;
+                if (dM.x >= -0.008 && dM.x <= 0.032 && dM.y >= -0.008 && dM.y <= 0.038) {
+                    vec2 q = dM / 0.028;
+                    float dLeft = -q.x;
+                    float dDiag = (q.x * 0.62 - q.y * 0.64) / 0.891067;
+                    float dBot = dot(q - vec2(0.0, 0.90), normalize(vec2(0.28, 0.64)));
+                    float dTri = max(dLeft, max(dDiag, dBot));
+                    vec2 pa = q - vec2(0.24, 0.68);
+                    vec2 ba = vec2(0.20, 0.40);
+                    float dStem = length(pa - ba * clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0)) - 0.085;
+                    float dc = min(dTri, dStem);
+                    float outM = 1.0 - smoothstep(0.085, 0.130, dc);
+                    float fillM = 1.0 - smoothstep(-0.015, 0.030, dc);
+                    vec3 fillCol = ((curFlags & 2) != 0) ? vec3(0.30, 0.95, 1.0) : vec3(0.98, 0.99, 1.0);
+                    col = mix(col, vec3(0.02, 0.03, 0.06), outM * 0.95);
+                    col = mix(col, fillCol, fillM);
+                }
+            }
         }
     } else {
         float h = clamp(rd.y, 0.0, 1.0);

@@ -3,6 +3,8 @@ package dev.minamorl.schorl.quest
 import android.app.Activity
 import android.graphics.SurfaceTexture
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.Surface
 import android.view.WindowManager
@@ -36,7 +38,8 @@ class MainActivity : Activity() {
 
         decoder = AtlasVideoDecoder(
             onSizeChanged = { w, h -> nativeNotifyVideoSize(w, h) },
-            onRequestKeyframe = { if (::connection.isInitialized) connection.sendReqKeyframe() }
+            onRequestKeyframe = { if (::connection.isInitialized) connection.sendReqKeyframe() },
+            onFrameRendered = { frameAvailable.set(true) }
         )
 
         connection = HostConnection(
@@ -45,6 +48,7 @@ class MainActivity : Activity() {
             onVideoFrame = { frame -> decoder.offerFrame(frame) },
             onSceneLayout = { layout -> nativeUpdateSceneLayout(layout.count, layout.floatData, layout.intData) },
             onShaderSource = { shader -> nativePushShader(shader.shaderId, shader.glslSource) },
+            onHostCursor = { cur -> nativeUpdateHostCursor(cur.windowId, cur.u, cur.v, cur.flags) },
             onDisconnected = { decoder.resetForReconnect() }
         )
 
@@ -78,9 +82,9 @@ class MainActivity : Activity() {
     fun onOesTextureReady(oesTexId: Int) {
         Log.i(TAG, "Creating SurfaceTexture bound to OES tex $oesTexId")
         val st = SurfaceTexture(oesTexId)
-        st.setOnFrameAvailableListener {
+        st.setOnFrameAvailableListener({
             frameAvailable.set(true)
-        }
+        }, Handler(Looper.getMainLooper()))
         val surf = Surface(st)
         surfaceTexture = st
         decoderSurface = surf
@@ -151,4 +155,5 @@ class MainActivity : Activity() {
     private external fun nativeUpdateSceneLayout(count: Int, floatData: FloatArray, intData: IntArray)
     private external fun nativePushShader(shaderId: Int, glslSource: String)
     private external fun nativeNotifyVideoSize(width: Int, height: Int)
+    private external fun nativeUpdateHostCursor(windowId: Int, u: Float, v: Float, flags: Int)
 }

@@ -27,6 +27,7 @@ uniform vec4  u_winUvRect[16];   // (u0, v0, u1, v1) inside u_atlas (v0=top, v1=
 uniform vec3  u_pointerOrigin;
 uniform vec3  u_pointerDir;
 uniform int   u_pointerActive;
+uniform vec4  u_hostCursor;      // xy = (u, v) in [0,1], z = window_id, w = flags (bit0=active, bit1=pressed)
 
 uniform sampler2D u_atlas;
 
@@ -59,8 +60,8 @@ WinHit traceWindows(vec3 ro, vec3 rd) {
         vec2 p = lro.xy + lrd.xy * t;
         vec2 halfSz = u_winSize[i].xy * 0.5;
         vec2 d = abs(p) - halfSz;
-        // Include a sleek 4mm bezel around the window
-        float bezel = 0.004;
+        // Include a crisp 10mm bezel around the window so displays and active focus stand out immediately
+        float bezel = 0.010;
         if (d.x <= bezel && d.y <= bezel) {
             best.hit = true;
             best.t = t;
@@ -98,9 +99,9 @@ vec3 sampleWindowColor(WinHit h, out bool isBezel) {
     bool grabbed = (flags & 4) != 0;
 
     if (isBezel) {
-        if (grabbed) return vec3(0.25, 0.95, 0.85);
-        if (focused) return vec3(0.32, 0.65, 1.00);
-        return vec3(0.11, 0.14, 0.20);
+        if (grabbed) return vec3(0.25, 1.00, 0.85);
+        if (focused) return vec3(0.22, 0.84, 1.00);
+        return vec3(0.24, 0.30, 0.42);
     }
 
     if (!mapped) {
@@ -113,6 +114,51 @@ vec3 sampleWindowColor(WinHit h, out bool isBezel) {
     vec4 rect = u_winUvRect[h.index];
     vec2 uv = mix(rect.xy, rect.zw, clamp(h.localUv, 0.0, 1.0));
     return sampleAtlasCrisp(uv, rect);
+}
+
+// Single-tap fast sampler for glossy floor reflections (keeps 90 Hz even with 6+ windows).
+vec3 sampleWindowColorFast(WinHit h) {
+    if (h.edgeDist > 0.0) {
+        int flags = int(u_winSize[h.index].z + 0.5);
+        return ((flags & 1) != 0) ? vec3(0.24, 0.78, 1.00) : vec3(0.13, 0.17, 0.24);
+    }
+    int flags = int(u_winSize[h.index].z + 0.5);
+    if ((flags & 2) == 0) return vec3(0.03, 0.04, 0.07);
+    vec4 rect = u_winUvRect[h.index];
+    vec2 uv = mix(rect.xy, rect.zw, clamp(h.localUv, 0.0, 1.0));
+    return texture(u_atlas, uv).rgb;
+}
+
+// Crisp 90 Hz host mouse arrow cursor rendered directly on the focused VR window.
+vec3 compositeHostCursor(vec3 baseCol, vec2 localUv, vec2 winSizeM, int winId) {
+    int curFlags = int(u_hostCursor.w + 0.5);
+    if ((curFlags & 1) == 0 || int(u_hostCursor.z + 0.5) != winId) return baseCol;
+    vec2 dM = (localUv - u_hostCursor.xy) * winSizeM;
+    // Fast bounding-box reject (~5cm around pointer tip)
+    if (dM.x < -0.012 || dM.x > 0.044 || dM.y < -0.012 || dM.y > 0.050) return baseCol;
+
+    vec2 q = dM / 0.036;
+    float dLeft = -q.x;
+    float dDiag = (q.x * 0.62 - q.y * 0.64) / 0.891067;
+    float dBot = dot(q - vec2(0.0, 0.90), normalize(vec2(0.28, 0.64)));
+    float dTri = max(dLeft, max(dDiag, dBot));
+
+    vec2 pa = q - vec2(0.24, 0.68);
+    vec2 ba = vec2(0.20, 0.40);
+    float dStem = length(pa - ba * clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0)) - 0.085;
+
+    float d = min(dTri, dStem);
+    bool pressed = (curFlags & 2) != 0;
+    float aa = 0.045;
+    float outlineMask = 1.0 - smoothstep(0.085, 0.085 + aa, d);
+    float fillMask    = 1.0 - smoothstep(-0.015, -0.015 + aa, d);
+    float glow        = exp(-max(d, 0.0) * 4.2) * (pressed ? 0.65 : 0.28);
+
+    vec3 fillCol = pressed ? vec3(0.25, 0.96, 1.0) : vec3(0.99, 0.99, 1.0);
+    vec3 col = baseCol + vec3(0.20, 0.82, 1.0) * glow;
+    col = mix(col, vec3(0.02, 0.03, 0.06), outlineMask * 0.96);
+    col = mix(col, fillCol, fillMask);
+    return col;
 }
 
 // Hash for crisp subtle stars in the upper dome
@@ -149,11 +195,11 @@ vec3 evalSky(vec3 rd) {
     return col;
 }
 
-// Infinite obsidian grid floor at y = 0 with live window reflections!
-vec3 evalFloor(vec3 ro, vec3 rd, out float tFloor) {
+// Infinite obsidian grid floor safely below eye height with live window reflections!
+vec3 evalFloor(vec3 ro, vec3 rd, float floorY, out float tFloor) {
     tFloor = 1e9;
-    if (rd.y >= -1e-4 || ro.y <= 0.0) return vec3(0.0);
-    float t = -ro.y / rd.y;
+    if (rd.y >= -1e-4 || ro.y <= floorY) return vec3(0.0);
+    float t = (floorY - ro.y) / rd.y;
     if (t <= 0.0 || t > 120.0) return vec3(0.0);
     tFloor = t;
 
@@ -179,8 +225,7 @@ vec3 evalFloor(vec3 ro, vec3 rd, out float tFloor) {
     vec3 reflDir = vec3(rd.x, -rd.y, rd.z);
     WinHit rh = traceWindows(p + vec3(0.0, 0.002, 0.0), reflDir);
     if (rh.hit) {
-        bool reflBezel = false;
-        vec3 reflCol = sampleWindowColor(rh, reflBezel);
+        vec3 reflCol = sampleWindowColorFast(rh);
         float fresnel = pow(1.0 - clamp(-rd.y, 0.0, 1.0), 3.0);
         float reflAtten = (0.10 + 0.26 * fresnel) * exp(-rh.t * 0.35);
         base += reflCol * reflAtten;
@@ -219,9 +264,10 @@ void main() {
 
     // 1. Evaluate 3D background (sky + reflective grid floor)
     float tFloor = 1e9;
+    float floorY = min(0.0, ro.y - 1.15);
     vec3 bg = evalSky(rd);
-    if (rd.y < -1e-4 && ro.y > 0.0) {
-        vec3 floorCol = evalFloor(ro, rd, tFloor);
+    if (rd.y < -1e-4 && ro.y > floorY) {
+        vec3 floorCol = evalFloor(ro, rd, floorY, tFloor);
         if (tFloor < 1e8) bg = floorCol;
     }
 
@@ -235,16 +281,22 @@ void main() {
         col = sampleWindowColor(wh, isBezel);
         sceneT = wh.t;
 
-        // Draw crisp cursor dot if controller pointer hits this window
-        if (u_pointerActive != 0 && !isBezel) {
-            WinHit ph = traceWindows(u_pointerOrigin, normalize(u_pointerDir));
-            if (ph.hit && ph.index == wh.index) {
-                vec2 delta = (wh.localUv - ph.localUv) * u_winSize[wh.index].xy;
-                float r = length(delta);
-                float dotMask = smoothstep(0.0085, 0.0045, r);
-                float ringMask = smoothstep(0.011, 0.008, r) - dotMask;
-                col = mix(col, vec3(0.05, 0.10, 0.18), ringMask * 0.9);
-                col = mix(col, vec3(0.35, 0.92, 1.0), dotMask * 0.95);
+        if (!isBezel) {
+            // Draw crisp 90 Hz host physical mouse cursor on the focused VR window
+            int winId = int(u_winSize[wh.index].w + 0.5);
+            col = compositeHostCursor(col, wh.localUv, u_winSize[wh.index].xy, winId);
+
+            // Draw crisp cursor dot if controller pointer hits this window
+            if (u_pointerActive != 0) {
+                WinHit ph = traceWindows(u_pointerOrigin, normalize(u_pointerDir));
+                if (ph.hit && ph.index == wh.index) {
+                    vec2 delta = (wh.localUv - ph.localUv) * u_winSize[wh.index].xy;
+                    float r = length(delta);
+                    float dotMask = smoothstep(0.0085, 0.0045, r);
+                    float ringMask = smoothstep(0.011, 0.008, r) - dotMask;
+                    col = mix(col, vec3(0.05, 0.10, 0.18), ringMask * 0.9);
+                    col = mix(col, vec3(0.35, 0.92, 1.0), dotMask * 0.95);
+                }
             }
         }
     }
