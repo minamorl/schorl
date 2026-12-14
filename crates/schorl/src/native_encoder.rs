@@ -31,16 +31,102 @@ impl EncoderBackend {
 }
 
 /// Default quantization parameter (`QP` / `CRF`) tuned for razor-sharp terminal
-/// and editor typography over USB (`adb reverse`).
+/// and editor typography over USB (`adb reverse`) and LAN Wi-Fi.
 pub const DEFAULT_QUALITY_QP: u8 = 16;
 
-/// Check whether `touchdeck-usb-session.service` is currently active and using
-/// the shared 2-CU RDNA2 VCN 3.1.2 hardware encoder.
+/// Default keyframe interval (frames at 60 fps -> 1.0s recovery on Wi-Fi).
+pub const DEFAULT_GOP_FRAMES: u32 = 60;
+
+/// Default VBV ceiling (Mbps) applied automatically when listening on LAN/Wi-Fi
+/// (`0.0.0.0` / non-loopback) to eliminate wireless burst stutter while keeping
+/// 4K desktop typography razor-sharp.
+pub const DEFAULT_WIFI_MAX_BITRATE_MBPS: u32 = 40;
+
+/// Full H.264 encoder configuration options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncoderOptions {
+    /// Hardware VAAPI or CPU `libx264`.
+    pub backend: EncoderBackend,
+    /// Quantization parameter / CRF (`10..=32`).
+    pub qp: u8,
+    /// Optional VBV max bitrate cap in Mbps (`None` = uncapped CQP/CRF).
+    pub max_bitrate_mbps: Option<u32>,
+    /// Keyframe (IDR) interval in frames (`15..=300`).
+    pub gop: u32,
+}
+
+impl EncoderOptions {
+    /// Build default options for `backend` and `qp`.
+    pub const fn new(backend: EncoderBackend, qp: u8) -> Self {
+        Self {
+            backend,
+            qp,
+            max_bitrate_mbps: None,
+            gop: DEFAULT_GOP_FRAMES,
+        }
+    }
+}
+
+/// Pure classifier for whether `touchdeck-usb-session.service` is actively
+/// consuming the shared RDNA2 VCN 3.1.2 hardware video encoder.
+///
+/// When TouchDeck runs in `--video-off` / `--pen-only` mode, VCN utilization is
+/// 0% and `h264_vaapi` is safe to select for 60 FPS 4K Quest 3 streaming.
+pub fn touchdeck_unit_uses_vcn(active_state: &str, description: &str, exec_start: &str) -> bool {
+    let active = matches!(
+        active_state.trim().to_ascii_lowercase().as_str(),
+        "active" | "activating" | "reloading"
+    );
+    if !active {
+        return false;
+    }
+    let desc_lower = description.to_ascii_lowercase();
+    if desc_lower.contains("video-off")
+        || desc_lower.contains("video off")
+        || desc_lower.contains("pen-only")
+        || desc_lower.contains("pen only")
+    {
+        return false;
+    }
+    let has_video_off_flag = exec_start
+        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ';' | ',' | '[' | ']' | '='))
+        .any(|tok| tok == "--video-off" || tok == "--pen-only");
+    !has_video_off_flag
+}
+
+/// Inspect `touchdeck-usb-session.service` via `systemctl --user show` and
+/// return `true` ONLY when it is actively encoding video on the shared VCN
+/// (returns `false` when inactive OR running in `--video-off` pen-only mode).
 pub fn is_touchdeck_vcn_active() -> bool {
-    Command::new("systemctl")
-        .args(["--user", "is-active", "--quiet", "touchdeck-usb-session.service"])
-        .status()
-        .is_ok_and(|s| s.success())
+    let Ok(output) = Command::new("systemctl")
+        .args([
+            "--user",
+            "show",
+            "touchdeck-usb-session.service",
+            "--property=ActiveState,Description,ExecStart",
+            "--no-pager",
+        ])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut active_state = "";
+    let mut description = "";
+    let mut exec_start = "";
+    for line in stdout.lines() {
+        if let Some(v) = line.strip_prefix("ActiveState=") {
+            active_state = v;
+        } else if let Some(v) = line.strip_prefix("Description=") {
+            description = v;
+        } else if let Some(v) = line.strip_prefix("ExecStart=") {
+            exec_start = v;
+        }
+    }
+    touchdeck_unit_uses_vcn(active_state, description, exec_start)
 }
 
 /// One encoded H.264 Annex-B Access Unit emitted by [`NativeH264Encoder`].
@@ -57,8 +143,7 @@ pub struct NativeH264Encoder {
     ffmpeg_bin: String,
     width: u32,
     height: u32,
-    backend: EncoderBackend,
-    qp: u8,
+    options: EncoderOptions,
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -72,8 +157,10 @@ impl std::fmt::Debug for NativeH264Encoder {
         f.debug_struct("NativeH264Encoder")
             .field("width", &self.width)
             .field("height", &self.height)
-            .field("backend", &self.backend)
-            .field("qp", &self.qp)
+            .field("backend", &self.options.backend)
+            .field("qp", &self.options.qp)
+            .field("max_bitrate_mbps", &self.options.max_bitrate_mbps)
+            .field("gop", &self.options.gop)
             .field("frames_encoded", &self.frames_encoded)
             .finish_non_exhaustive()
     }
@@ -98,9 +185,21 @@ impl NativeH264Encoder {
         backend: EncoderBackend,
         qp: u8,
     ) -> io::Result<Self> {
+        Self::start_with_options(ffmpeg_bin, width, height, EncoderOptions::new(backend, qp))
+    }
+
+    /// Start an encoder with full [`EncoderOptions`] (including optional Wi-Fi VBV cap).
+    pub fn start_with_options(
+        ffmpeg_bin: impl Into<String>,
+        width: u32,
+        height: u32,
+        mut options: EncoderOptions,
+    ) -> io::Result<Self> {
         let ffmpeg_bin = ffmpeg_bin.into();
-        let qp = qp.clamp(10, 32);
-        let mut child = spawn_ffmpeg(&ffmpeg_bin, width, height, backend, qp)?;
+        options.qp = options.qp.clamp(10, 32);
+        options.gop = options.gop.clamp(15, 300);
+        options.max_bitrate_mbps = options.max_bitrate_mbps.filter(|&m| m > 0).map(|m| m.clamp(5, 200));
+        let mut child = spawn_ffmpeg(&ffmpeg_bin, width, height, options)?;
         let stdin = child
             .stdin
             .take()
@@ -115,8 +214,7 @@ impl NativeH264Encoder {
             ffmpeg_bin,
             width,
             height,
-            backend,
-            qp,
+            options,
             child,
             stdin,
             stdout,
@@ -128,12 +226,17 @@ impl NativeH264Encoder {
 
     /// Which encoder backend is active.
     pub const fn backend(&self) -> EncoderBackend {
-        self.backend
+        self.options.backend
     }
 
     /// Active QP / CRF quality setting.
     pub const fn qp(&self) -> u8 {
-        self.qp
+        self.options.qp
+    }
+
+    /// Active VBV bitrate ceiling in Mbps (if configured).
+    pub const fn max_bitrate_mbps(&self) -> Option<u32> {
+        self.options.max_bitrate_mbps
     }
 
     /// Restart the `ffmpeg` pipeline so the very next [`Self::encode_yuv420p`] call
@@ -141,12 +244,11 @@ impl NativeH264Encoder {
     pub fn reset_for_keyframe(&mut self) -> io::Result<()> {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let restarted = Self::start_with_qp(
+        let restarted = Self::start_with_options(
             self.ffmpeg_bin.clone(),
             self.width,
             self.height,
-            self.backend,
-            self.qp,
+            self.options,
         )?;
         *self = restarted;
         Ok(())
@@ -244,17 +346,12 @@ impl Drop for NativeH264Encoder {
     }
 }
 
-fn spawn_ffmpeg(
-    ffmpeg_bin: &str,
-    width: u32,
-    height: u32,
-    backend: EncoderBackend,
-    qp: u8,
-) -> io::Result<Child> {
+/// Build the exact `ffmpeg` argument vector for `(width, height, options)`.
+pub fn build_ffmpeg_args(width: u32, height: u32, options: EncoderOptions) -> Vec<String> {
     let size = format!("{width}x{height}");
-    let qp_str = qp.to_string();
-    let mut cmd = Command::new(ffmpeg_bin);
-    cmd.args([
+    let qp_str = options.qp.clamp(10, 32).to_string();
+    let gop_str = options.gop.clamp(15, 300).to_string();
+    let mut args: Vec<String> = [
         "-hide_banner",
         "-loglevel",
         "error",
@@ -276,83 +373,139 @@ fn spawn_ffmpeg(
         "60",
         "-i",
         "pipe:0",
-    ]);
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
 
-    match backend {
+    match options.backend {
         EncoderBackend::Vaapi => {
-            cmd.args([
-                "-vaapi_device",
-                "/dev/dri/renderD128",
-                "-vf",
-                "format=nv12,hwupload",
-                "-c:v",
-                "h264_vaapi",
-                "-profile:v",
-                "high",
-                "-rc_mode",
-                "CQP",
-                "-qp",
-                &qp_str,
-                "-bf",
-                "0",
-                "-g",
-                "120",
-                "-async_depth",
-                "1",
+            args.extend(
+                [
+                    "-vaapi_device",
+                    "/dev/dri/renderD128",
+                    "-vf",
+                    "format=nv12,hwupload",
+                    "-c:v",
+                    "h264_vaapi",
+                    "-profile:v",
+                    "high",
+                ]
+                .into_iter()
+                .map(str::to_owned),
+            );
+            if let Some(max_mbps) = options.max_bitrate_mbps {
+                let avg_mbps = (max_mbps * 3 / 4).max(5);
+                let buf_mbps = (max_mbps / 2).max(4);
+                args.extend([
+                    "-rc_mode".to_owned(),
+                    "VBR".to_owned(),
+                    "-b:v".to_owned(),
+                    format!("{avg_mbps}M"),
+                    "-maxrate".to_owned(),
+                    format!("{max_mbps}M"),
+                    "-bufsize".to_owned(),
+                    format!("{buf_mbps}M"),
+                ]);
+            } else {
+                args.extend([
+                    "-rc_mode".to_owned(),
+                    "CQP".to_owned(),
+                    "-qp".to_owned(),
+                    qp_str,
+                ]);
+            }
+            args.extend([
+                "-bf".to_owned(),
+                "0".to_owned(),
+                "-g".to_owned(),
+                gop_str,
+                "-async_depth".to_owned(),
+                "1".to_owned(),
             ]);
         }
         EncoderBackend::Libx264 => {
-            cmd.args([
-                "-c:v",
-                "libx264",
-                "-profile:v",
-                "high",
-                "-preset",
-                "ultrafast",
-                "-tune",
-                "zerolatency",
-                "-x264-params",
-                "sliced-threads=1:rc-lookahead=0:sync-lookahead=0:bframes=0:repeat-headers=1:colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=off",
-                "-crf",
-                &qp_str,
-                "-bf",
-                "0",
-                "-g",
-                "120",
+            args.extend(
+                [
+                    "-c:v",
+                    "libx264",
+                    "-profile:v",
+                    "high",
+                    "-preset",
+                    "ultrafast",
+                    "-tune",
+                    "zerolatency",
+                    "-x264-params",
+                    "sliced-threads=1:rc-lookahead=0:sync-lookahead=0:bframes=0:repeat-headers=1:colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=off",
+                    "-crf",
+                ]
+                .into_iter()
+                .map(str::to_owned),
+            );
+            args.push(qp_str);
+            if let Some(max_mbps) = options.max_bitrate_mbps {
+                let buf_mbps = (max_mbps / 2).max(4);
+                args.extend([
+                    "-maxrate".to_owned(),
+                    format!("{max_mbps}M"),
+                    "-bufsize".to_owned(),
+                    format!("{buf_mbps}M"),
+                ]);
+            }
+            args.extend([
+                "-bf".to_owned(),
+                "0".to_owned(),
+                "-g".to_owned(),
+                gop_str,
             ]);
         }
     }
 
-    cmd.args([
-        "-color_primaries",
-        "bt709",
-        "-color_trc",
-        "bt709",
-        "-colorspace",
-        "bt709",
-        "-color_range",
-        "tv",
-        "-fps_mode",
-        "passthrough",
-        "-avioflags",
-        "direct",
-        "-flvflags",
-        "no_duration_filesize",
-        "-muxdelay",
-        "0",
-        "-muxpreload",
-        "0",
-        "-flush_packets",
-        "1",
-        "-f",
-        "flv",
-        "pipe:1",
-    ])
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::inherit());
+    args.extend(
+        [
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-colorspace",
+            "bt709",
+            "-color_range",
+            "tv",
+            "-fps_mode",
+            "passthrough",
+            "-avioflags",
+            "direct",
+            "-flvflags",
+            "no_duration_filesize",
+            "-muxdelay",
+            "0",
+            "-muxpreload",
+            "0",
+            "-flush_packets",
+            "1",
+            "-f",
+            "flv",
+            "pipe:1",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    args
+}
 
-    cmd.spawn()
+fn spawn_ffmpeg(
+    ffmpeg_bin: &str,
+    width: u32,
+    height: u32,
+    options: EncoderOptions,
+) -> io::Result<Child> {
+    let args = build_ffmpeg_args(width, height, options);
+    Command::new(ffmpeg_bin)
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
 }
 
 /// Parse an ISO 14496-15 `AVCDecoderConfigurationRecord` into `(nal_len_size, annex_b_sps_pps)`.
@@ -486,5 +639,70 @@ mod tests {
         assert_eq!(&annex_b[0..sps_pps.len()], &sps_pps[..]);
         assert_eq!(&annex_b[sps_pps.len()..sps_pps.len() + 4], &[0, 0, 0, 1]);
         assert_eq!(annex_b[sps_pps.len() + 4] & 0x1F, 5);
+    }
+
+    #[test]
+    fn touchdeck_vcn_detection_allows_vaapi_in_video_off_mode() {
+        // Real video-off service unit string observed on nixos
+        assert!(!touchdeck_unit_uses_vcn(
+            "active",
+            "TouchDeck USB Video-Off Pen-Only Mode (HDMI-A-1)",
+            "{ path=/.../touchdeck-usb ; argv[]=/.../touchdeck-usb --video-off --target-output HDMI-A-1 }"
+        ));
+        // Flag-only detection even with generic description
+        assert!(!touchdeck_unit_uses_vcn(
+            "active",
+            "TouchDeck USB Session",
+            "argv[]=/usr/bin/touchdeck-usb --pen-only --target-output HDMI-A-1"
+        ));
+        // Inactive service never consumes VCN
+        assert!(!touchdeck_unit_uses_vcn(
+            "inactive",
+            "TouchDeck USB 120FPS Display",
+            "argv[]=/usr/bin/touchdeck-usb --output TouchDeck-USB"
+        ));
+        // Active full video streaming TouchDeck DOES consume VCN -> keep libx264
+        assert!(touchdeck_unit_uses_vcn(
+            "active",
+            "TouchDeck USB 120FPS Display",
+            "argv[]=/usr/bin/touchdeck-usb --output TouchDeck-USB --fps 120"
+        ));
+    }
+
+    #[test]
+    fn ffmpeg_args_configure_vaapi_and_wifi_vbv_properly() {
+        let vaapi_cqp = build_ffmpeg_args(3840, 2160, EncoderOptions::new(EncoderBackend::Vaapi, 16));
+        assert!(vaapi_cqp.windows(2).any(|w| w == ["-rc_mode", "CQP"]));
+        assert!(vaapi_cqp.windows(2).any(|w| w == ["-qp", "16"]));
+        assert!(vaapi_cqp.windows(2).any(|w| w == ["-colorspace", "bt709"]));
+
+        let vaapi_wifi = build_ffmpeg_args(
+            3840,
+            2160,
+            EncoderOptions {
+                backend: EncoderBackend::Vaapi,
+                qp: 16,
+                max_bitrate_mbps: Some(40),
+                gop: 60,
+            },
+        );
+        assert!(vaapi_wifi.windows(2).any(|w| w == ["-rc_mode", "VBR"]));
+        assert!(vaapi_wifi.windows(2).any(|w| w == ["-maxrate", "40M"]));
+        assert!(vaapi_wifi.windows(2).any(|w| w == ["-bufsize", "20M"]));
+        assert!(vaapi_wifi.windows(2).any(|w| w == ["-g", "60"]));
+
+        let x264_wifi = build_ffmpeg_args(
+            3840,
+            2160,
+            EncoderOptions {
+                backend: EncoderBackend::Libx264,
+                qp: 16,
+                max_bitrate_mbps: Some(36),
+                gop: 60,
+            },
+        );
+        assert!(x264_wifi.windows(2).any(|w| w == ["-crf", "16"]));
+        assert!(x264_wifi.windows(2).any(|w| w == ["-maxrate", "36M"]));
+        assert!(x264_wifi.windows(2).any(|w| w == ["-bufsize", "18M"]));
     }
 }

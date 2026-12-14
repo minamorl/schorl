@@ -56,6 +56,8 @@ pub mod grab;
 pub mod hands;
 pub mod launcher;
 pub mod native_atlas;
+pub mod native_cockpit;
+pub mod native_discovery;
 pub mod native_encoder;
 pub mod native_input;
 pub mod native_mirror;

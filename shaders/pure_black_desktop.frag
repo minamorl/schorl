@@ -2,11 +2,20 @@
 precision highp float;
 
 // =============================================================================
-// Schorl Pure-Black Hyprland Desktop World Shader
+// Schorl Pure-Black Hyprland Desktop World Shader (Multi-Panel Anti-Shimmer Ed.)
 //
 // Zero sky, zero stars, zero floor, zero grid, zero reflections — pure #000000
-// void with crisp 4K Linux desktop panel(s) floating at eye level.
-// Runs at 90 Hz locally on Quest 3 XR2 Gen 2 with minimal GPU load.
+// void with crisp multi-panel Linux desktop surfaces floating in 3D space.
+//
+// Anti-shimmer & fullscreen edge-flicker hardening:
+// 1. Quad-consistent `fwidth` 1.35px smooth edge AA feather (no hard binary
+//    cutout stair-step flicker when the head moves micro-angles).
+// 2. Mild `-0.08` LOD bias + gentle `0.12` bounded CAS (eliminates pancake-lens
+//    high-frequency shimmering while pairing with 16x anisotropic mipmaps).
+// 3. Smoothly fades CAS + negative LOD bias to 0 within 4px of every panel
+//    border, and trims 2.0 atlas texels at the outer edge so Hyprland border /
+//    rounding / fullscreen edge compression pixels never shimmer on #000000.
+// 4. Teal grab outline ONLY when `(flags & 4) != 0` (`WIN_FLAG_GRABBED`).
 // =============================================================================
 
 in vec2 v_ndc;
@@ -30,21 +39,34 @@ uniform vec4  u_hostCursor;      // xy = (u, v) in [0,1], z = window_id, w = fla
 
 uniform sampler2D u_atlas;
 
+// Tunable optical constants
+const float ATLAS_LOD_BIAS = -0.08;
+const float CAS_STRENGTH   = 0.12;
+const float EDGE_TRIM_PX   = 2.0;
+const float AA_FEATHER_PX  = 1.35;
+const float SHARP_FADE_PX  = 4.0;
+const float AA_GUARD_M     = 0.012;
+const float GRAB_BEZEL_M   = 0.008;
+
 struct WinHit {
     bool hit;
+    bool inside;
     float t;
     int index;
+    vec2 localPos;
+    vec2 halfSz;
     vec2 localUv; // (0,0)=top-left, (1,1)=bottom-right
-    float edgeDist;
 };
 
-WinHit traceWindows(vec3 ro, vec3 rd) {
+WinHit traceWindows(vec3 ro, vec3 rd, bool includeAaGuard) {
     WinHit best;
     best.hit = false;
+    best.inside = false;
     best.t = 1e9;
     best.index = -1;
+    best.localPos = vec2(0.0);
+    best.halfSz = vec2(1.0);
     best.localUv = vec2(0.0);
-    best.edgeDist = 0.0;
 
     int count = min(u_windowCount, 16);
     for (int i = 0; i < count; i++) {
@@ -53,42 +75,70 @@ WinHit traceWindows(vec3 ro, vec3 rd) {
         if (abs(lrd.z) < 1e-5) continue;
 
         float t = -lro.z / lrd.z;
-        if (t <= 0.02 || t >= best.t) continue;
+        if (t <= 0.02) continue;
 
         vec2 p = lro.xy + lrd.xy * t;
         vec2 halfSz = u_winSize[i].xy * 0.5;
         vec2 d = abs(p) - halfSz;
 
-        // Frameless pure-black presentation by default; show thin teal outline only while grabbed.
         int flags = int(u_winSize[i].z + 0.5);
-        float bezel = ((flags & 4) != 0) ? 0.008 : 0.0;
-        if (d.x <= bezel && d.y <= bezel) {
+        float bezel = ((flags & 4) != 0) ? GRAB_BEZEL_M : 0.0;
+        bool isInside = (d.x <= bezel && d.y <= bezel);
+        float margin = includeAaGuard ? (bezel + AA_GUARD_M) : bezel;
+        if (d.x > margin || d.y > margin) continue;
+
+        // Always prioritize true panel hits over an AA guard apron of another panel.
+        bool take = false;
+        if (!best.hit) {
+            take = true;
+        } else if (isInside && !best.inside) {
+            take = true;
+        } else if (isInside == best.inside && t < best.t) {
+            take = true;
+        }
+
+        if (take) {
             best.hit = true;
+            best.inside = isInside;
             best.t = t;
             best.index = i;
+            best.localPos = p;
+            best.halfSz = halfSz;
             best.localUv = vec2(p.x / u_winSize[i].x + 0.5, 0.5 - p.y / u_winSize[i].y);
-            best.edgeDist = max(d.x, d.y);
         }
     }
     return best;
 }
 
-// Bounded Contrast Adaptive Sharpening + slight negative LOD bias for razor-sharp
-// 4K desktop typography on Quest 3 pancake optics without halo ringing.
-vec3 sampleAtlasCrisp(vec2 uv, vec4 rect) {
+// Gentle bounded CAS with edge-attenuated LOD bias & 2px outer border trim.
+// Pairs with 16x anisotropic mipmaps so oblique side/bottom cockpit panels and
+// fullscreen video borders stay rock-steady without pancake-lens shimmer.
+vec3 sampleAtlasStable(vec2 localUv, vec4 rect, float sharpWeight) {
     vec2 texel = 1.0 / vec2(textureSize(u_atlas, 0));
-    vec2 lo = rect.xy;
-    vec2 hi = rect.zw;
-    vec3 c = texture(u_atlas, clamp(uv, lo, hi), -0.40).rgb;
-    vec3 n = texture(u_atlas, clamp(uv + vec2(0.0, -texel.y), lo, hi), -0.40).rgb;
-    vec3 s = texture(u_atlas, clamp(uv + vec2(0.0,  texel.y), lo, hi), -0.40).rgb;
-    vec3 e = texture(u_atlas, clamp(uv + vec2( texel.x, 0.0), lo, hi), -0.40).rgb;
-    vec3 w = texture(u_atlas, clamp(uv + vec2(-texel.x, 0.0), lo, hi), -0.40).rgb;
+    vec2 rectSpan = max(rect.zw - rect.xy, texel * 2.0);
+    // Trim up to EDGE_TRIM_PX texels from panel edges (clamped safely for tiny slots)
+    // to strip Hyprland border_size/rounding or fullscreen edge artifacts.
+    vec2 trim = min(texel * EDGE_TRIM_PX, rectSpan * 0.02);
+    vec2 lo = rect.xy + trim;
+    vec2 hi = rect.zw - trim;
+    vec2 uv = mix(lo, hi, clamp(localUv, 0.0, 1.0));
+
+    float lodBias = ATLAS_LOD_BIAS * sharpWeight;
+    vec3 c = texture(u_atlas, clamp(uv, lo, hi), lodBias).rgb;
+    float strength = CAS_STRENGTH * sharpWeight;
+    if (strength <= 0.002) {
+        return c;
+    }
+
+    vec3 n = texture(u_atlas, clamp(uv + vec2(0.0, -texel.y), lo, hi), lodBias).rgb;
+    vec3 s = texture(u_atlas, clamp(uv + vec2(0.0,  texel.y), lo, hi), lodBias).rgb;
+    vec3 e = texture(u_atlas, clamp(uv + vec2( texel.x, 0.0), lo, hi), lodBias).rgb;
+    vec3 w = texture(u_atlas, clamp(uv + vec2(-texel.x, 0.0), lo, hi), lodBias).rgb;
     vec3 mn = min(c, min(min(n, s), min(e, w)));
     vec3 mx = max(c, max(max(n, s), max(e, w)));
     vec3 avg = (n + s + e + w) * 0.25;
-    vec3 sharp = c + (c - avg) * 0.30;
-    return clamp(sharp, mn * 0.94, mx * 1.03);
+    vec3 sharp = c + (c - avg) * strength;
+    return clamp(sharp, mn * 0.97, mx * 1.02);
 }
 
 // Optional crisp 90 Hz cursor overlay (disabled when host bakes real OS cursor into video).
@@ -149,27 +199,54 @@ void main() {
     vec3 col = vec3(0.0);
     float sceneT = 1e9;
 
-    WinHit wh = traceWindows(ro, rd);
+    WinHit wh = traceWindows(ro, rd, true);
     if (wh.hit) {
-        sceneT = wh.t;
+        // Compute screen-space pixel footprint on the panel plane inside the
+        // continuous AA guard band so 2x2 derivatives never diverge at edges.
+        vec2 fw = clamp(fwidth(wh.localPos), vec2(1e-5), vec2(0.02));
+        vec2 innerDist = wh.halfSz - abs(wh.localPos);
+
         int flags = int(u_winSize[wh.index].z + 0.5);
-        if (wh.edgeDist > 0.0) {
-            col = vec3(0.25, 1.00, 0.85);
-        } else if ((flags & 2) == 0) {
-            col = vec3(0.02, 0.02, 0.03);
-        } else {
-            vec4 rect = u_winUvRect[wh.index];
-            vec2 uv = mix(rect.xy, rect.zw, clamp(wh.localUv, 0.0, 1.0));
-            col = sampleAtlasCrisp(uv, rect);
-            int winId = int(u_winSize[wh.index].w + 0.5);
-            col = compositeHostCursor(col, wh.localUv, u_winSize[wh.index].xy, winId);
+        bool grabbed = (flags & 4) != 0;
+        bool mapped = (flags & 2) != 0;
+
+        vec2 contentCov = smoothstep(vec2(0.0), fw * AA_FEATHER_PX, innerDist);
+        float contentAlpha = contentCov.x * contentCov.y;
+
+        if (grabbed) {
+            vec2 outerDist = (wh.halfSz + vec2(GRAB_BEZEL_M)) - abs(wh.localPos);
+            vec2 outerCov = smoothstep(vec2(0.0), fw * AA_FEATHER_PX, outerDist);
+            float outerAlpha = outerCov.x * outerCov.y;
+            if (outerAlpha > 0.001) {
+                sceneT = wh.t;
+                vec3 panelCol = vec3(0.02, 0.02, 0.03);
+                if (mapped && contentAlpha > 0.001) {
+                    vec2 sf = smoothstep(vec2(0.0), fw * SHARP_FADE_PX, innerDist);
+                    panelCol = sampleAtlasStable(wh.localUv, u_winUvRect[wh.index], sf.x * sf.y);
+                    int winId = int(u_winSize[wh.index].w + 0.5);
+                    panelCol = compositeHostCursor(panelCol, wh.localUv, u_winSize[wh.index].xy, winId);
+                }
+                vec3 bezelCol = vec3(0.25, 1.00, 0.85);
+                vec3 combined = mix(bezelCol, panelCol, contentAlpha);
+                col = mix(col, combined, outerAlpha);
+            }
+        } else if (contentAlpha > 0.001) {
+            sceneT = wh.t;
+            vec3 panelCol = vec3(0.02, 0.02, 0.03);
+            if (mapped) {
+                vec2 sf = smoothstep(vec2(0.0), fw * SHARP_FADE_PX, innerDist);
+                panelCol = sampleAtlasStable(wh.localUv, u_winUvRect[wh.index], sf.x * sf.y);
+                int winId = int(u_winSize[wh.index].w + 0.5);
+                panelCol = compositeHostCursor(panelCol, wh.localUv, u_winSize[wh.index].xy, winId);
+            }
+            col = mix(col, panelCol, contentAlpha);
         }
     }
 
     // Show controller laser only while user is actively holding/moving a Quest controller
     if (u_pointerActive != 0) {
         vec3 pdir = normalize(u_pointerDir);
-        WinHit ph = traceWindows(u_pointerOrigin, pdir);
+        WinHit ph = traceWindows(u_pointerOrigin, pdir, false);
         float maxLen = ph.hit ? ph.t : 4.0;
         float glow = pointerBeamGlow(ro, rd, u_pointerOrigin, pdir, maxLen, sceneT);
         col += vec3(0.25, 0.78, 1.0) * glow * 0.75;

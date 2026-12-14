@@ -440,6 +440,22 @@ WorldUniforms resolveWorldUniforms(GLuint prog, const char* label) {
     return u;
 }
 
+bool hasGlExtension(const char* target) {
+    GLint numExts = 0;
+    glGetIntegerv(GL_NUM_EXTENSIONS, &numExts);
+    if (numExts > 0) {
+        for (GLint i = 0; i < numExts; ++i) {
+            const char* ext = reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
+            if (ext && std::strcmp(ext, target) == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+    const char* all = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+    return all && std::strstr(all, target) != nullptr;
+}
+
 bool allocateAtlasTexture(GLuint tex, GLuint fbo, int w, int h, bool wantSrgb, float maxAniso) {
     auto tryAlloc = [&](bool useSrgb) -> bool {
         while (glGetError() != GL_NO_ERROR) {}
@@ -448,8 +464,11 @@ bool allocateAtlasTexture(GLuint tex, GLuint fbo, int w, int h, bool wantSrgb, f
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        float appliedAniso = 1.0f;
         if (maxAniso > 1.0f) {
-            glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, std::min(16.0f, maxAniso));
+            const float reqAniso = std::clamp(maxAniso, 1.0f, 16.0f);
+            glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, reqAniso);
+            glGetTexParameterfv(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, &appliedAniso);
         }
         glTexImage2D(
             GL_TEXTURE_2D, 0,
@@ -465,8 +484,9 @@ bool allocateAtlasTexture(GLuint tex, GLuint fbo, int w, int h, bool wantSrgb, f
         GLenum err = glGetError();
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glBindTexture(GL_TEXTURE_2D, 0);
-        LOGI("Atlas alloc %dx%d srgb=%d fboStatus=0x%x glErr=0x%x",
-             w, h, useSrgb ? 1 : 0, static_cast<unsigned>(fboStatus), static_cast<unsigned>(err));
+        LOGI("Atlas alloc %dx%d srgb=%d aniso=%.1fx(max=%.1fx) fboStatus=0x%x glErr=0x%x",
+             w, h, useSrgb ? 1 : 0, appliedAniso, maxAniso,
+             static_cast<unsigned>(fboStatus), static_cast<unsigned>(err));
         return (fboStatus == GL_FRAMEBUFFER_COMPLETE) && (err == GL_NO_ERROR);
     };
 
@@ -779,9 +799,11 @@ void renderLoop() {
     glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
 
     float maxAniso = 1.0f;
-    const char* glExts = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
-    if (glExts && std::strstr(glExts, "GL_EXT_texture_filter_anisotropic")) {
+    if (hasGlExtension("GL_EXT_texture_filter_anisotropic")) {
         glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &maxAniso);
+        LOGI("GL_EXT_texture_filter_anisotropic supported: maxAniso=%.1fx", maxAniso);
+    } else {
+        LOGW("GL_EXT_texture_filter_anisotropic not advertised by GLES driver");
     }
 
     GLuint atlasTex = 0;

@@ -11,17 +11,23 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Resilient single-TCP connection to the Linux `schorl-native` host
- * (default `127.0.0.1:27189` over `adb reverse tcp:27189 tcp:27189`, or LAN).
+ * Resilient single-TCP connection to the Linux `schorl-native` host with
+ * seamless USB (`127.0.0.1:27189` via `adb reverse`) <-> Wi-Fi LAN automatic
+ * fallback and UDP beacon discovery.
  */
 class HostConnection(
-    private val host: String,
+    private val explicitHost: String?,
     private val port: Int,
+    private val savedLanEndpointProvider: () -> Pair<String?, Int>,
+    private val onLanEndpointConnected: (host: String, port: Int) -> Unit,
     private val onVideoFrame: (SchorlProtocol.VideoFrameMsg) -> Unit,
     private val onSceneLayout: (SchorlProtocol.SceneLayoutMsg) -> Unit,
     private val onShaderSource: (SchorlProtocol.ShaderSourceMsg) -> Unit,
     private val onHostCursor: (SchorlProtocol.HostCursorMsg) -> Unit,
-    private val onDisconnected: () -> Unit
+    private val onDisconnected: () -> Unit,
+    private val discoverLanHost: () -> LanHostDiscovery.DiscoveredHost? = {
+        LanHostDiscovery.discoverHost()
+    }
 ) {
     private val running = AtomicBoolean(false)
     private val outbound = LinkedBlockingQueue<(DataOutputStream) -> Unit>(64)
@@ -59,7 +65,6 @@ class HostConnection(
         sx: Float, sy: Float,
         qx: Float, qy: Float, qz: Float, qw: Float
     ) {
-        // Drop stale controller messages if socket is momentarily slow
         if (outbound.remainingCapacity() < 8) return
         enqueue { out ->
             SchorlProtocol.writeControllerState(
@@ -98,18 +103,84 @@ class HostConnection(
     @Volatile
     private var activeOut: DataOutputStream? = null
 
+    private fun tryConnectCandidate(
+        candidate: LanHostDiscovery.EndpointCandidate
+    ): Socket? {
+        var socket: Socket? = null
+        return try {
+            Log.i(
+                TAG,
+                "Trying schorl-native at ${candidate.host}:${candidate.port} (${candidate.source}) ..."
+            )
+            socket = Socket()
+            socket.tcpNoDelay = true
+            runCatching { socket.receiveBufferSize = 512 * 1024 }
+            socket.connect(
+                InetSocketAddress(candidate.host, candidate.port),
+                candidate.connectTimeoutMs
+            )
+            socket
+        } catch (e: Exception) {
+            runCatching { socket?.close() }
+            if (running.get()) {
+                Log.d(
+                    TAG,
+                    "Candidate ${candidate.host}:${candidate.port} (${candidate.source}) unreachable: ${e.message}"
+                )
+            }
+            null
+        }
+    }
+
+    private fun connectSeamless(): Pair<Socket, LanHostDiscovery.EndpointCandidate>? {
+        val (savedHost, savedPort) = savedLanEndpointProvider()
+        val initial = LanHostDiscovery.buildInitialCandidates(
+            explicitHost = explicitHost,
+            explicitPort = port,
+            savedLanHost = savedHost,
+            savedLanPort = savedPort
+        )
+        for (candidate in initial) {
+            if (!running.get()) return null
+            val sock = tryConnectCandidate(candidate)
+            if (sock != null) {
+                return Pair(sock, candidate)
+            }
+        }
+        if (!running.get()) return null
+
+        // USB wired and known LAN hosts unavailable -> discover Linux host via UDP beacon.
+        val discovered = discoverLanHost() ?: return null
+        val discCandidate = LanHostDiscovery.EndpointCandidate(
+            host = discovered.host,
+            port = discovered.port,
+            connectTimeoutMs = 1500,
+            source = "udp-discovery(${discovered.hostname})"
+        )
+        val sock = tryConnectCandidate(discCandidate) ?: return null
+        return Pair(sock, discCandidate)
+    }
+
     private fun readLoop() {
         while (running.get()) {
             var socket: Socket? = null
             try {
-                Log.i(TAG, "Connecting to schorl-native at $host:$port ...")
-                socket = Socket()
-                socket.tcpNoDelay = true
-                socket.connect(InetSocketAddress(host, port), 2000)
+                val connected = connectSeamless()
+                if (connected == null) {
+                    if (running.get()) {
+                        Thread.sleep(600)
+                    }
+                    continue
+                }
+                socket = connected.first
+                val chosen = connected.second
                 activeSocket = socket
                 activeOut = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), 16 * 1024))
                 val input = DataInputStream(BufferedInputStream(socket.getInputStream(), 256 * 1024))
-                Log.i(TAG, "Connected to schorl-native at $host:$port")
+                Log.i(TAG, "Connected to schorl-native at ${chosen.host}:${chosen.port} via ${chosen.source}")
+                if (!LanHostDiscovery.isLoopback(chosen.host)) {
+                    runCatching { onLanEndpointConnected(chosen.host, chosen.port) }
+                }
                 sendReqKeyframe()
 
                 while (running.get()) {
@@ -120,6 +191,8 @@ class HostConnection(
                         is SchorlProtocol.HostMessage.Cursor -> onHostCursor(msg.msg)
                     }
                 }
+            } catch (_: InterruptedException) {
+                break
             } catch (e: Exception) {
                 if (running.get()) {
                     Log.w(TAG, "Host connection closed/failed: ${e.message}")
@@ -133,7 +206,7 @@ class HostConnection(
 
             if (running.get()) {
                 try {
-                    Thread.sleep(750)
+                    Thread.sleep(600)
                 } catch (_: InterruptedException) {
                     break
                 }

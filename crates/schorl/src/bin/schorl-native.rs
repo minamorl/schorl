@@ -1,32 +1,41 @@
-//! `schorl-native` — Quest 3 native OpenXR shader-driven Linux multi-window host.
+//! `schorl-native` — Quest 3 native OpenXR shader-driven Linux multi-window &
+//! multi-panel Hyprland cockpit host.
 //!
-//! Runs a standalone Wayland compositor (`schorl-compositor::HeadlessSession`),
-//! packs committed Wayland windows into a damage-driven BT.709 `yuv420p` 2D
-//! atlas (`3840x2160` default, 16px macroblock-aligned gutters, zero crop),
-//! encodes to low-latency H.264 Annex-B (`libx264` auto-selected when TouchDeck
-//! VCN 3.1.2 is active, or `h264_vaapi`), watches a hot-swappable GLSL ES 3.20
-//! 3D world fragment shader (`--shader <path>`), and streams both over a single
-//! TCP connection (`adb reverse tcp:27189 tcp:27189` or LAN) to the Quest 3
-//! native OpenXR APK.
+//! Supports two modes over one unified `SCNL` v1 TCP protocol (`adb reverse`
+//! USB wired OR Wi-Fi LAN with UDP auto-discovery):
+//! 1. **Mirror / Multi-Panel Cockpit Mode** (`--mirror-output` / `--mirror-panel`):
+//!    Captures one or more live Hyprland outputs (`HDMI-A-1`, `SCHORL-MAIN`,
+//!    `SCHORL-SIDE`, `SCHORL-BOTTOM`, ...) via `ext-image-copy-capture-v1`
+//!    with native cursor baking, packs them into a 16px-aligned BT.709
+//!    `yuv420p` stream (single 1:1 or 4K asymmetric multi-panel atlas with
+//!    2560x1440 exact 1:1 center budget), encodes via `h264_vaapi` (auto-selected
+//!    whenever TouchDeck is inactive or in `--video-off` pen-only mode) or
+//!    `libx264`, and arranges all panels in an ergonomic curved 3D cockpit.
+//! 2. **Standalone Wayland Compositor Mode** (default when no `--mirror-*` flag):
+//!    Runs `schorl-compositor::HeadlessSession` with up to 16 Wayland windows.
 //!
 //! # Usage
 //! ```text
-//! schorl-native [--bind 127.0.0.1:27189] [--shader shaders/default_world.frag]
-//!               [--encoder auto|x264|vaapi] [--qp 16] [--atlas 3840x2160]
-//!               [--window-size 1600x1000] [--exec 'foot'] [-- cmd args...]
-//!   --mirror-output <HDMI-A-1|auto>  (headless pure-black Hyprland mirror)
-//!   --panel-width 2.35 --panel-distance 1.45 [--max-size WxH]
-//!   --ctl recenter | output <NAME> | size <W> [DIST] | max-size <WxH|native> | status
+//! schorl-native [--bind 0.0.0.0:27189] [--shader shaders/pure_black_desktop.frag]
+//!               [--encoder auto|vaapi|x264] [--qp 16] [--max-bitrate-mbps 40]
+//!               [--atlas 3840x2160] [--mirror-output HDMI-A-1]
+//!               [--mirror-panel OUTPUT[:ROLE][:WxH]]...
+//!               [--cockpit-preset cockpit-right|cockpit-left|dual-side|single]
+//!               [--resolution-mode balanced|main-priority]
+//!               [--panel-width 2.35] [--panel-distance 1.45] [--max-size WxH|native]
+//!               [--discovery-port 27190 | --no-discovery]
+//!               [--on-disconnect-cmd CMD] [--disconnect-restore-secs 15]
+//!               [--ctl <command...>]
 //! ```
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitCode};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -34,8 +43,17 @@ use std::time::{Duration, Instant, SystemTime};
 
 use schorl::launcher::add_browser_isolation;
 use schorl::native_atlas::WindowAtlas;
+use schorl::native_cockpit::{
+    CTL_HELP, CockpitLayout, CockpitPreset, CtlCommand, DEFAULT_MAIN_DISTANCE_M,
+    DEFAULT_MAIN_WIDTH_M, HeadAnchor, MirrorAtlas, MirrorPanelSpec, PanelRole, ResolutionMode,
+    effective_capture_max_size, parse_ctl_command, parse_wxh_dims, slot_uv_rect,
+};
+use schorl::native_discovery::{
+    DEFAULT_DISCOVERY_PORT, LanDiscoveryBeacon, should_advertise_lan,
+};
 use schorl::native_encoder::{
-    DEFAULT_QUALITY_QP, EncoderBackend, NativeH264Encoder, is_touchdeck_vcn_active,
+    DEFAULT_GOP_FRAMES, DEFAULT_QUALITY_QP, DEFAULT_WIFI_MAX_BITRATE_MBPS, EncoderBackend,
+    EncoderOptions, NativeH264Encoder, is_touchdeck_vcn_active,
 };
 use schorl::native_input::{NativeHostInput, NativeHostInputEvent};
 use schorl::native_mirror::MirrorOutputCapture;
@@ -60,11 +78,9 @@ use schorl_panel::panel::PanelPose;
 const DEFAULT_SHADER_SRC: &str = include_str!("../../../../shaders/default_world.frag");
 const PURE_BLACK_SHADER_SRC: &str = include_str!("../../../../shaders/pure_black_desktop.frag");
 const DEFAULT_ARC_RADIUS_M: f32 = 1.45;
-const DEFAULT_EYE_HEIGHT_M: f32 = 1.32;
 const DEFAULT_WINDOW_HEIGHT_M: f32 = 0.78;
-const DEFAULT_MIRROR_WIDTH_M: f32 = 2.35;
-const DEFAULT_MIRROR_DISTANCE_M: f32 = 1.45;
 const WINDOW_ARC_GAP_M: f32 = 0.12;
+const DEFAULT_DISCONNECT_RESTORE_SECS: u64 = 15;
 
 fn default_ctl_sock_path() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR")
@@ -81,18 +97,27 @@ struct Config {
     shader_path: Option<PathBuf>,
     encoder: Option<EncoderBackend>,
     qp: u8,
+    /// `None` = auto (40 Mbps VBV when LAN-bound, uncapped on loopback);
+    /// `Some(None)` = explicitly uncapped (`0`); `Some(Some(m))` = explicit cap.
+    max_bitrate_mbps: Option<Option<u32>>,
+    gop: u32,
     ffmpeg_bin: String,
     atlas_w: u32,
     atlas_h: u32,
     window_size: (i32, i32),
     enable_host_input: bool,
     exec_cmds: Vec<Vec<String>>,
-    mirror_output: Option<String>,
+    mirror_panels: Vec<MirrorPanelSpec>,
+    cockpit_preset: Option<CockpitPreset>,
+    resolution_mode: ResolutionMode,
     panel_width_m: f32,
     panel_distance_m: f32,
     max_size: Option<(u32, u32)>,
     ctl_sock: PathBuf,
     ctl_cmd: Option<String>,
+    discovery_port: Option<u16>,
+    on_disconnect_cmd: Option<String>,
+    disconnect_restore_secs: u64,
 }
 
 impl Default for Config {
@@ -102,37 +127,54 @@ impl Default for Config {
             shader_path: None,
             encoder: None,
             qp: DEFAULT_QUALITY_QP,
+            max_bitrate_mbps: None,
+            gop: DEFAULT_GOP_FRAMES,
             ffmpeg_bin: std::env::var("SCHORL_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_owned()),
             atlas_w: 3840,
             atlas_h: 2160,
             window_size: (1600, 1000),
             enable_host_input: true,
             exec_cmds: Vec::new(),
-            mirror_output: None,
-            panel_width_m: DEFAULT_MIRROR_WIDTH_M,
-            panel_distance_m: DEFAULT_MIRROR_DISTANCE_M,
+            mirror_panels: Vec::new(),
+            cockpit_preset: None,
+            resolution_mode: ResolutionMode::Balanced,
+            panel_width_m: DEFAULT_MAIN_WIDTH_M,
+            panel_distance_m: DEFAULT_MAIN_DISTANCE_M,
             max_size: None,
             ctl_sock: default_ctl_sock_path(),
             ctl_cmd: None,
+            discovery_port: Some(DEFAULT_DISCOVERY_PORT),
+            on_disconnect_cmd: None,
+            disconnect_restore_secs: DEFAULT_DISCONNECT_RESTORE_SECS,
         }
     }
 }
 
-fn parse_wxh(val: &str, flag: &str) -> Result<(u32, u32), String> {
-    let (w, h) = val
-        .split_once('x')
-        .ok_or_else(|| format!("{flag} must be WxH, e.g. 3840x2160"))?;
-    let ww: u32 = w.parse().map_err(|_| format!("invalid width for {flag}"))?;
-    let hh: u32 = h.parse().map_err(|_| format!("invalid height for {flag}"))?;
-    if ww < 16 || hh < 16 {
-        return Err(format!("{flag} dimensions too small"));
+impl Config {
+    fn resolved_max_bitrate_mbps(&self) -> Option<u32> {
+        match self.max_bitrate_mbps {
+            Some(explicit) => explicit,
+            None => {
+                if should_advertise_lan(&self.bind) {
+                    Some(DEFAULT_WIFI_MAX_BITRATE_MBPS)
+                } else {
+                    None
+                }
+            }
+        }
     }
-    Ok((ww, hh))
 }
 
 fn parse_args() -> Result<Config, String> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from<I>(iter: I) -> Result<Config, String>
+where
+    I: IntoIterator<Item = String>,
+{
     let mut cfg = Config::default();
-    let mut args = std::env::args().skip(1);
+    let mut args = iter.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--bind" => {
@@ -163,25 +205,63 @@ fn parse_args() -> Result<Config, String> {
                     .map_err(|_| "invalid --qp value")?
                     .clamp(10, 32);
             }
+            "--max-bitrate-mbps" => {
+                let val = args
+                    .next()
+                    .ok_or("--max-bitrate-mbps requires an integer Mbps (0 = uncapped)")?;
+                let mbps: u32 = val
+                    .parse()
+                    .map_err(|_| "invalid --max-bitrate-mbps value")?;
+                cfg.max_bitrate_mbps = if mbps == 0 {
+                    Some(None)
+                } else {
+                    Some(Some(mbps.clamp(5, 200)))
+                };
+            }
+            "--gop" => {
+                let val = args.next().ok_or("--gop requires an integer 15..300")?;
+                cfg.gop = val
+                    .parse::<u32>()
+                    .map_err(|_| "invalid --gop value")?
+                    .clamp(15, 300);
+            }
             "--ffmpeg" => {
                 cfg.ffmpeg_bin = args.next().ok_or("--ffmpeg requires a path")?;
             }
             "--atlas" => {
                 let val = args.next().ok_or("--atlas requires WxH")?;
-                let (w, h) = parse_wxh(&val, "--atlas")?;
+                let (w, h) = parse_wxh_dims(&val, "--atlas")?;
                 cfg.atlas_w = w;
                 cfg.atlas_h = h;
             }
             "--window-size" => {
                 let val = args.next().ok_or("--window-size requires WxH")?;
-                let (w, h) = parse_wxh(&val, "--window-size")?;
+                let (w, h) = parse_wxh_dims(&val, "--window-size")?;
                 cfg.window_size = (w as i32, h as i32);
             }
             "--mirror-output" => {
-                cfg.mirror_output = Some(
-                    args.next()
-                        .ok_or("--mirror-output requires an output name (e.g. HDMI-A-1 or auto)")?,
-                );
+                let out = args
+                    .next()
+                    .ok_or("--mirror-output requires an output name (e.g. HDMI-A-1 or auto)")?;
+                cfg.mirror_panels.push(MirrorPanelSpec::parse(&out)?);
+            }
+            "--mirror-panel" => {
+                let raw = args
+                    .next()
+                    .ok_or("--mirror-panel requires OUTPUT[:ROLE][:WxH]")?;
+                cfg.mirror_panels.push(MirrorPanelSpec::parse(&raw)?);
+            }
+            "--cockpit-preset" => {
+                let val = args
+                    .next()
+                    .ok_or("--cockpit-preset requires cockpit-right|cockpit-left|dual-side|single")?;
+                cfg.cockpit_preset = Some(CockpitPreset::parse(&val)?);
+            }
+            "--resolution-mode" => {
+                let val = args
+                    .next()
+                    .ok_or("--resolution-mode requires balanced|main-priority")?;
+                cfg.resolution_mode = ResolutionMode::parse(&val)?;
             }
             "--panel-width" => {
                 let val = args.next().ok_or("--panel-width requires meters (e.g. 2.35)")?;
@@ -204,8 +284,32 @@ fn parse_args() -> Result<Config, String> {
                 if val.eq_ignore_ascii_case("native") {
                     cfg.max_size = None;
                 } else {
-                    cfg.max_size = Some(parse_wxh(&val, "--max-size")?);
+                    cfg.max_size = Some(parse_wxh_dims(&val, "--max-size")?);
                 }
+            }
+            "--discovery-port" => {
+                let val = args.next().ok_or("--discovery-port requires a UDP port")?;
+                let port: u16 = val
+                    .parse()
+                    .map_err(|_| "invalid --discovery-port value")?;
+                cfg.discovery_port = if port == 0 { None } else { Some(port) };
+            }
+            "--no-discovery" => {
+                cfg.discovery_port = None;
+            }
+            "--on-disconnect-cmd" => {
+                cfg.on_disconnect_cmd = Some(
+                    args.next()
+                        .ok_or("--on-disconnect-cmd requires a shell command")?,
+                );
+            }
+            "--disconnect-restore-secs" => {
+                let val = args
+                    .next()
+                    .ok_or("--disconnect-restore-secs requires seconds")?;
+                cfg.disconnect_restore_secs = val
+                    .parse::<u64>()
+                    .map_err(|_| "invalid --disconnect-restore-secs value")?;
             }
             "--ctl-sock" => {
                 cfg.ctl_sock = PathBuf::from(args.next().ok_or("--ctl-sock requires a path")?);
@@ -213,10 +317,7 @@ fn parse_args() -> Result<Config, String> {
             "--ctl" => {
                 let rest: Vec<String> = args.collect();
                 if rest.is_empty() {
-                    return Err(
-                        "--ctl requires a command: recenter | output <NAME|auto> | size <W> [DIST] | max-size <WxH|native> | status"
-                            .to_owned(),
-                    );
+                    return Err(format!("--ctl requires a command: {CTL_HELP}"));
                 }
                 cfg.ctl_cmd = Some(rest.join(" "));
                 break;
@@ -239,14 +340,18 @@ fn parse_args() -> Result<Config, String> {
                 break;
             }
             "-h" | "--help" => {
-                return Err(
+                return Err(format!(
                     "Usage: schorl-native [--bind 0.0.0.0:27189] [--shader world.frag] \
-                     [--encoder auto|x264|vaapi] [--qp 16] [--mirror-output HDMI-A-1|auto] \
+                     [--encoder auto|vaapi|x264] [--qp 16] [--max-bitrate-mbps 40] [--gop 60] \
+                     [--mirror-output HDMI-A-1|auto] [--mirror-panel OUTPUT[:ROLE][:WxH]] \
+                     [--cockpit-preset cockpit-right|cockpit-left|dual-side|single] \
+                     [--resolution-mode balanced|main-priority] \
                      [--panel-width 2.35] [--panel-distance 1.45] [--max-size WxH|native] \
-                     [--ctl-sock PATH] [--ctl recenter|output|size|max-size|status] \
+                     [--discovery-port 27190 | --no-discovery] \
+                     [--on-disconnect-cmd CMD] [--disconnect-restore-secs 15] \
+                     [--ctl-sock PATH] [--ctl <{CTL_HELP}>] \
                      [--atlas 3840x2160] [--window-size 1600x1000] [--exec 'foot'] [-- cmd args...]"
-                        .to_owned(),
-                );
+                ));
             }
             other => {
                 let mut rest = vec![other.to_owned()];
@@ -255,6 +360,12 @@ fn parse_args() -> Result<Config, String> {
                 break;
             }
         }
+    }
+    if let Some(first) = cfg.mirror_panels.first_mut()
+        && first.max_size.is_none()
+        && cfg.max_size.is_some()
+    {
+        first.max_size = cfg.max_size;
     }
     Ok(cfg)
 }
@@ -285,21 +396,6 @@ struct ZoomSavedState {
     size_m: [f32; 2],
 }
 
-#[derive(Debug, Clone, Copy)]
-struct HeadAnchor {
-    pos: Vec3,
-    forward_yaw: f32,
-}
-
-impl Default for HeadAnchor {
-    fn default() -> Self {
-        Self {
-            pos: Vec3::new(0.0, DEFAULT_EYE_HEIGHT_M, 0.0),
-            forward_yaw: 0.0,
-        }
-    }
-}
-
 struct ConnectedClient {
     writer: TcpStream,
     rx: Receiver<io::Result<Option<ClientMessage>>>,
@@ -320,37 +416,88 @@ fn spawn_reader_thread(mut stream: TcpStream) -> Receiver<io::Result<Option<Clie
 }
 
 fn start_encoder(cfg: &Config, w: u32, h: u32) -> io::Result<NativeH264Encoder> {
+    let max_mbps = cfg.resolved_max_bitrate_mbps();
+    let make_opts = |backend| EncoderOptions {
+        backend,
+        qp: cfg.qp,
+        max_bitrate_mbps: max_mbps,
+        gop: cfg.gop,
+    };
+
     if let Some(backend) = cfg.encoder {
-        return NativeH264Encoder::start_with_qp(&cfg.ffmpeg_bin, w, h, backend, cfg.qp);
+        return NativeH264Encoder::start_with_options(&cfg.ffmpeg_bin, w, h, make_opts(backend));
     }
-    // Preserve 2-CU RDNA2 VCN 3.1.2 headroom for TouchDeck USB 120 FPS when active.
+
+    // Only avoid VAAPI when TouchDeck is actively streaming video on the shared VCN.
+    // When TouchDeck is inactive OR running in `--video-off` pen-only mode, VCN usage
+    // is 0% and `h264_vaapi` delivers rock-solid 60-90 FPS at ~3-5ms/frame!
     if is_touchdeck_vcn_active() {
         eprintln!(
-            "[schorl-native] touchdeck-usb-session.service active -> selecting libx264 (0% VCN contention)"
+            "[schorl-native] touchdeck-usb-session.service active with video -> selecting libx264 (0% VCN contention)"
         );
-        return NativeH264Encoder::start_with_qp(
+        return NativeH264Encoder::start_with_options(
             &cfg.ffmpeg_bin,
             w,
             h,
-            EncoderBackend::Libx264,
-            cfg.qp,
+            make_opts(EncoderBackend::Libx264),
         );
     }
+
     if std::path::Path::new("/dev/dri/renderD128").exists() {
-        match NativeH264Encoder::start_with_qp(
-            &cfg.ffmpeg_bin,
-            w,
-            h,
-            EncoderBackend::Vaapi,
-            cfg.qp,
-        ) {
-            Ok(enc) => return Ok(enc),
+        let vaapi_opts = make_opts(EncoderBackend::Vaapi);
+        match NativeH264Encoder::start_with_options(&cfg.ffmpeg_bin, w, h, vaapi_opts) {
+            Ok(enc) => {
+                eprintln!(
+                    "[schorl-native] VCN available (TouchDeck inactive or video-off) -> selected h264_vaapi (max_bitrate={max_mbps:?} Mbps)"
+                );
+                return Ok(enc);
+            }
             Err(e) => {
-                eprintln!("[schorl-native] h264_vaapi spawn failed ({e}); falling back to libx264");
+                eprintln!(
+                    "[schorl-native] h264_vaapi spawn failed ({e}); falling back to libx264"
+                );
             }
         }
     }
-    NativeH264Encoder::start_with_qp(&cfg.ffmpeg_bin, w, h, EncoderBackend::Libx264, cfg.qp)
+    NativeH264Encoder::start_with_options(&cfg.ffmpeg_bin, w, h, make_opts(EncoderBackend::Libx264))
+}
+
+fn fallback_encoder_after_vaapi_error(
+    cfg: &Config,
+    w: u32,
+    h: u32,
+    yuv: &[u8],
+) -> Option<(NativeH264Encoder, schorl::native_encoder::EncodedUnit)> {
+    // If VBR VAAPI failed at encode time, first try CQP VAAPI before dropping to CPU libx264.
+    if cfg.resolved_max_bitrate_mbps().is_some()
+        && std::path::Path::new("/dev/dri/renderD128").exists()
+        && let Ok(mut cqp_vaapi) = NativeH264Encoder::start_with_options(
+            &cfg.ffmpeg_bin,
+            w,
+            h,
+            EncoderOptions {
+                backend: EncoderBackend::Vaapi,
+                qp: cfg.qp,
+                max_bitrate_mbps: None,
+                gop: cfg.gop,
+            },
+        )
+        && let Ok(unit) = cqp_vaapi.encode_yuv420p(yuv)
+    {
+        eprintln!("[schorl-native] switched h264_vaapi to CQP mode");
+        return Some((cqp_vaapi, unit));
+    }
+
+    eprintln!("[schorl-native] switching encoder fallback to libx264");
+    let opts = EncoderOptions {
+        backend: EncoderBackend::Libx264,
+        qp: cfg.qp,
+        max_bitrate_mbps: cfg.resolved_max_bitrate_mbps(),
+        gop: cfg.gop,
+    };
+    let mut sw = NativeH264Encoder::start_with_options(&cfg.ffmpeg_bin, w, h, opts).ok()?;
+    let unit = sw.encode_yuv420p(yuv).ok()?;
+    Some((sw, unit))
 }
 
 /// Extract horizontal yaw (radians, 0 along `-Z`, positive toward `+X`) from a unit quaternion.
@@ -395,8 +542,6 @@ fn recenter_all_windows(
     windows: &mut HashMap<WindowId, WindowVisualState>,
     compositor: &mut HeadlessSession,
 ) -> Option<WindowId> {
-    // Keep coding windows (terminals, editors, browsers) in the primary center/right slots
-    // and tuck `schorl-launcher` neatly onto the side.
     let mut ordered: Vec<WindowId> = active_ids.to_vec();
     ordered.sort_by_key(|id| {
         let is_launcher = compositor
@@ -563,7 +708,7 @@ fn main() -> ExitCode {
         };
     }
 
-    let result = if cfg.mirror_output.is_some() {
+    let result = if !cfg.mirror_panels.is_empty() {
         run_mirror_mode(cfg)
     } else {
         run(cfg)
@@ -581,9 +726,8 @@ fn send_ctl_command(sock_path: &PathBuf, cmd: &str) -> io::Result<String> {
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
     writeln!(stream, "{cmd}")?;
     stream.flush()?;
-    let mut reader = BufReader::new(stream);
     let mut reply = String::new();
-    let _ = reader.read_line(&mut reply)?;
+    let _ = stream.read_to_string(&mut reply)?;
     Ok(reply)
 }
 
@@ -598,6 +742,7 @@ struct MirrorSharedFrame {
     output_name: String,
     backend: String,
     capture_count: u64,
+    connected: bool,
 }
 
 struct MirrorCaptureWorker {
@@ -626,6 +771,7 @@ impl MirrorCaptureWorker {
                         if let Ok(mut g) = shared.lock() {
                             g.output_name = out_name.clone();
                             g.backend = backend_name.clone();
+                            g.connected = true;
                         }
                         let mut got_initial = false;
                         while !stop_bg.load(Ordering::Relaxed) {
@@ -633,7 +779,7 @@ impl MirrorCaptureWorker {
                                 thread::sleep(Duration::from_millis(30));
                                 continue;
                             }
-                            match cap.capture_next(Duration::from_millis(40)) {
+                            match cap.capture_next(Duration::from_millis(32)) {
                                 Ok(Some(info)) => {
                                     got_initial = true;
                                     if let Ok(mut g) = shared.lock() {
@@ -648,19 +794,26 @@ impl MirrorCaptureWorker {
                                         g.last_convert_ms = info.convert_ms;
                                         g.generation = g.generation.wrapping_add(1);
                                         g.capture_count = g.capture_count.wrapping_add(1);
+                                        g.connected = true;
                                     }
                                 }
                                 Ok(None) => {}
                                 Err(e) => {
                                     eprintln!(
-                                        "[schorl-native] mirror capture interrupted ({e}); reconnecting..."
+                                        "[schorl-native] mirror capture '{out_name}' interrupted ({e}); reconnecting..."
                                     );
+                                    if let Ok(mut g) = shared.lock() {
+                                        g.connected = false;
+                                    }
                                     break;
                                 }
                             }
                         }
                     }
                     Err(e) => {
+                        if let Ok(mut g) = shared.lock() {
+                            g.connected = false;
+                        }
                         eprintln!(
                             "[schorl-native] mirror capture connect '{requested_output}' failed ({e}); retrying in 500ms"
                         );
@@ -697,59 +850,256 @@ impl Drop for MirrorCaptureWorker {
     }
 }
 
-fn mirror_panel_pose(anchor: HeadAnchor, distance_m: f32) -> (Vec3, Quat) {
-    let yaw = anchor.forward_yaw;
-    let pos = Vec3::new(
-        anchor.pos.x + distance_m * yaw.sin(),
-        anchor.pos.y.clamp(0.40, 2.40),
-        anchor.pos.z - distance_m * yaw.cos(),
-    );
-    let quat = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), -yaw);
-    (pos, quat)
+struct MirrorPanelRuntime {
+    window_id: u32,
+    requested_output: String,
+    active_max_size: Option<(u32, u32)>,
+    shared: Arc<Mutex<MirrorSharedFrame>>,
+    worker: Option<MirrorCaptureWorker>,
+    seen_gen: u64,
+    frame_available: bool,
+    scratch_yuv: Vec<u8>,
+    stat_cap_start: u64,
+    latest_cap_fps: f32,
 }
 
-fn mirror_panel_size(width_m: f32, pixel_w: u32, pixel_h: u32) -> [f32; 2] {
-    let aspect = (pixel_w as f32 / pixel_h.max(1) as f32).clamp(0.4, 4.0);
-    [width_m, width_m / aspect]
+impl MirrorPanelRuntime {
+    fn new(
+        window_id: u32,
+        output: String,
+        max_size: Option<(u32, u32)>,
+        enabled: bool,
+        capture_active: &Arc<AtomicBool>,
+    ) -> Self {
+        let shared = Arc::new(Mutex::new(MirrorSharedFrame {
+            output_name: output.clone(),
+            ..MirrorSharedFrame::default()
+        }));
+        let worker = enabled.then(|| {
+            MirrorCaptureWorker::spawn(
+                output.clone(),
+                max_size,
+                Arc::clone(&shared),
+                Arc::clone(capture_active),
+            )
+        });
+        Self {
+            window_id,
+            requested_output: output,
+            active_max_size: max_size,
+            shared,
+            worker,
+            seen_gen: 0,
+            frame_available: false,
+            scratch_yuv: Vec::new(),
+            stat_cap_start: 0,
+            latest_cap_fps: 0.0,
+        }
+    }
+
+    fn reconfigure(
+        &mut self,
+        output: &str,
+        max_size: Option<(u32, u32)>,
+        enabled: bool,
+        capture_active: &Arc<AtomicBool>,
+    ) -> bool {
+        if !enabled {
+            if let Some(w) = self.worker.take() {
+                w.shutdown();
+            }
+            self.frame_available = false;
+            return false;
+        }
+        let need_restart = self.worker.is_none()
+            || self.requested_output != output
+            || self.active_max_size != max_size;
+        if need_restart {
+            if let Some(w) = self.worker.take() {
+                w.shutdown();
+            }
+            self.requested_output = output.to_owned();
+            self.active_max_size = max_size;
+            self.seen_gen = 0;
+            self.frame_available = false;
+            if let Ok(mut g) = self.shared.lock() {
+                g.generation = 0;
+                g.connected = false;
+                g.output_name = output.to_owned();
+            }
+            self.worker = Some(MirrorCaptureWorker::spawn(
+                self.requested_output.clone(),
+                self.active_max_size,
+                Arc::clone(&self.shared),
+                Arc::clone(capture_active),
+            ));
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MirrorGrab {
+    window_id: u32,
+    hand: u8,
+    distance: f32,
+    offset: Vec3,
+}
+
+fn sync_mirror_topology(
+    layout: &CockpitLayout,
+    runtimes: &mut Vec<MirrorPanelRuntime>,
+    mirror_atlas: &mut MirrorAtlas,
+    capture_active: &Arc<AtomicBool>,
+    panel_count_atomic: &Arc<AtomicUsize>,
+) -> bool {
+    let enabled_indices = layout.enabled_indices();
+    let enabled_roles: Vec<PanelRole> = enabled_indices
+        .iter()
+        .map(|&i| layout.panels[i].role)
+        .collect();
+    let enabled_count = enabled_indices.len();
+    panel_count_atomic.store(enabled_count, Ordering::Relaxed);
+
+    let atlas_changed = if enabled_count >= 2 {
+        mirror_atlas.configure(&enabled_roles, layout.resolution_mode)
+    } else {
+        false
+    };
+
+    // Align runtime vector with layout.panels by window_id.
+    runtimes.retain(|rt| layout.panels.iter().any(|p| p.window_id == rt.window_id));
+    let mut restarted_any = false;
+    for (idx, panel) in layout.panels.iter().enumerate() {
+        let desired_max = if !panel.enabled {
+            panel.max_size_override
+        } else if enabled_count >= 2 {
+            let slot_pos = enabled_indices
+                .iter()
+                .position(|&ei| ei == idx)
+                .unwrap_or(0);
+            let budget = mirror_atlas
+                .budgets()
+                .get(slot_pos)
+                .copied()
+                .unwrap_or(schorl::native_cockpit::AtlasCellBudget {
+                    dst_x: 0,
+                    dst_y: 0,
+                    max_w: mirror_atlas.width(),
+                    max_h: mirror_atlas.height(),
+                });
+            effective_capture_max_size(budget, panel.role, enabled_count, panel.max_size_override)
+        } else {
+            panel.max_size_override
+        };
+
+        if let Some(rt) = runtimes.iter_mut().find(|r| r.window_id == panel.window_id) {
+            if rt.reconfigure(&panel.output, desired_max, panel.enabled, capture_active) {
+                restarted_any = true;
+            }
+        } else {
+            runtimes.push(MirrorPanelRuntime::new(
+                panel.window_id,
+                panel.output.clone(),
+                desired_max,
+                panel.enabled,
+                capture_active,
+            ));
+            restarted_any = true;
+        }
+    }
+
+    // Keep runtimes in the same order as layout.panels.
+    let order: HashMap<u32, usize> = layout
+        .panels
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.window_id, i))
+        .collect();
+    runtimes.sort_by_key(|rt| order.get(&rt.window_id).copied().unwrap_or(usize::MAX));
+
+    atlas_changed || restarted_any
+}
+
+fn run_disconnect_restore_hook(cmd: &str) {
+    eprintln!("[schorl-native] Quest 3 disconnected past grace window -> running restore hook: {cmd}");
+    match Command::new("sh").args(["-c", cmd]).status() {
+        Ok(st) if st.success() => {
+            eprintln!("[schorl-native] disconnect restore hook completed cleanly");
+        }
+        Ok(st) => {
+            eprintln!("[schorl-native] disconnect restore hook exited with {st}");
+        }
+        Err(e) => {
+            eprintln!("[schorl-native] disconnect restore hook failed to launch: {e}");
+        }
+    }
 }
 
 fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
-    let mut target_output = cfg
-        .mirror_output
-        .clone()
-        .unwrap_or_else(|| "auto".to_owned());
-    let mut target_max_size = cfg.max_size;
-    let shared = Arc::new(Mutex::new(MirrorSharedFrame::default()));
+    let mut layout = CockpitLayout::from_specs(
+        &cfg.mirror_panels,
+        cfg.panel_width_m,
+        cfg.panel_distance_m,
+        cfg.cockpit_preset,
+        cfg.resolution_mode,
+    );
+    let mut mirror_atlas = MirrorAtlas::new(cfg.atlas_w, cfg.atlas_h);
     let capture_active = Arc::new(AtomicBool::new(false));
-    let mut worker = MirrorCaptureWorker::spawn(
-        target_output.clone(),
-        target_max_size,
-        Arc::clone(&shared),
-        Arc::clone(&capture_active),
+    let panel_count_atomic = Arc::new(AtomicUsize::new(layout.enabled_count()));
+    let mut runtimes: Vec<MirrorPanelRuntime> = Vec::new();
+    sync_mirror_topology(
+        &layout,
+        &mut runtimes,
+        &mut mirror_atlas,
+        &capture_active,
+        &panel_count_atomic,
     );
 
-    // Wait briefly for first frame so encoder starts at exact native output resolution.
-    let wait_start = Instant::now();
-    let (mut enc_w, mut enc_h) = (cfg.atlas_w & !1, cfg.atlas_h & !1);
-    while wait_start.elapsed() < Duration::from_secs(3) {
-        if let Ok(g) = shared.lock()
-            && g.generation > 0
-            && g.width >= 16
-            && g.height >= 16
-        {
-            enc_w = g.width;
-            enc_h = g.height;
-            break;
+    // Wait briefly for initial frame(s) so single-panel encoder starts at exact output resolution.
+    let multi_initial = layout.enabled_count() >= 2;
+    let (mut enc_w, mut enc_h) = (mirror_atlas.width(), mirror_atlas.height());
+    if !multi_initial {
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_secs(3) {
+            if let Some(rt) = runtimes.first()
+                && let Ok(g) = rt.shared.lock()
+                && g.generation > 0
+                && g.width >= 16
+                && g.height >= 16
+            {
+                enc_w = g.width;
+                enc_h = g.height;
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
         }
-        thread::sleep(Duration::from_millis(15));
     }
 
     let listener = TcpListener::bind(&cfg.bind)?;
     listener.set_nonblocking(true)?;
+    let local_addr = listener.local_addr()?;
     eprintln!(
-        "[schorl-native] MIRROR MODE listening on tcp://{} (pure-black Hyprland desktop, zero dummy window)",
-        listener.local_addr()?
+        "[schorl-native] MIRROR MODE listening on tcp://{local_addr} (panels={}, preset={}, res_mode={})",
+        layout.enabled_count(),
+        layout.preset.as_str(),
+        layout.resolution_mode.as_str()
     );
+
+    // Automatically advertise over LAN Wi-Fi when bound to wildcard/LAN IP.
+    let _discovery_beacon = if let Some(dport) = cfg.discovery_port
+        && should_advertise_lan(&cfg.bind)
+    {
+        Some(LanDiscoveryBeacon::spawn(
+            local_addr.port(),
+            dport,
+            "mirror",
+            Arc::clone(&panel_count_atomic),
+        ))
+    } else {
+        None
+    };
 
     let _ = fs::remove_file(&cfg.ctl_sock);
     let ctl_listener = match UnixListener::bind(&cfg.ctl_sock) {
@@ -769,11 +1119,12 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut encoder = start_encoder(&cfg, enc_w, enc_h)?;
     eprintln!(
-        "[schorl-native] H.264 BT.709 mirror encoder ready: {} ({}x{}, qp={})",
+        "[schorl-native] H.264 BT.709 mirror encoder ready: {} ({}x{}, qp={}, max_bitrate={:?} Mbps)",
         encoder.backend().as_str(),
         enc_w,
         enc_h,
-        encoder.qp()
+        encoder.qp(),
+        encoder.max_bitrate_mbps()
     );
 
     let (mut shader_src, mut shader_mtime) =
@@ -789,156 +1140,269 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
     let mut settle_recenter_at: Option<Instant> = None;
     let mut settle_recenter_count: u8 = 0;
 
-    let mut panel_width_m = cfg.panel_width_m;
-    let mut panel_distance_m = cfg.panel_distance_m;
-    let (mut panel_pos, mut panel_quat) = mirror_panel_pose(head_anchor, panel_distance_m);
-    let mut panel_size_m = mirror_panel_size(panel_width_m, enc_w, enc_h);
-    let mut grab: Option<(u8, f32, Vec3)> = None;
+    let mut grab: Option<MirrorGrab> = None;
     let mut prev_buttons: [u8; 2] = [0; 2];
 
     let mut client: Option<ConnectedClient> = None;
+    let mut had_client_session = false;
+    let mut disconnected_at: Option<Instant> = None;
+    let mut restore_fired_for_disconnect = false;
+
     let mut frame_seq: u32 = 0;
-    let mut seen_gen: u64 = 0;
-    let mut frame_available = false;
+    let mut single_local_yuv: Vec<u8> = Vec::new();
     let mut frame_dirty = false;
     let mut layout_dirty = true;
     let mut needs_keyframe = false;
     let mut needs_tail_flush = false;
-    let mut local_yuv: Vec<u8> = Vec::new();
     let started = Instant::now();
     let mut last_encode = Instant::now() - Duration::from_secs(1);
 
     // Rolling host capture/encode telemetry (1s window)
     let mut stat_window_start = Instant::now();
     let mut stat_enc_frames: u32 = 0;
-    let mut stat_cap_start_count: u64 = 0;
     let mut latest_enc_fps: f32 = 0.0;
-    let mut latest_cap_fps: f32 = 0.0;
     let mut latest_disp_fps: f32 = 0.0;
     let mut latest_dec_fps: f32 = 0.0;
     let mut latest_gpu_ms: f32 = 0.0;
 
     loop {
-        // 1. Control socket commands (recenter / output / size / max-size / status)
+        // 1. Control socket commands (backwards-compatible + multi-panel cockpit extensions)
         if let Some(ctl) = ctl_listener.as_ref() {
             while let Ok((mut conn, _)) = ctl.accept() {
                 let _ = conn.set_read_timeout(Some(Duration::from_millis(200)));
                 let mut line = String::new();
                 let mut reader = BufReader::new(conn.try_clone()?);
                 if reader.read_line(&mut line).is_ok() {
-                    let parts: Vec<&str> = line.split_whitespace().collect();
-                    let reply = match parts.as_slice() {
-                        ["recenter"] => {
+                    let reply = match parse_ctl_command(&line) {
+                        Ok(CtlCommand::Recenter) => {
                             grab = None;
                             settle_recenter_at = None;
-                            let (p, q) = mirror_panel_pose(head_anchor, panel_distance_m);
-                            panel_pos = p;
-                            panel_quat = q;
                             last_centered_anchor = Some(head_anchor);
                             layout_dirty = true;
+                            let main_w = layout
+                                .panels
+                                .first()
+                                .map_or(DEFAULT_MAIN_WIDTH_M, |p| p.width_m);
                             eprintln!(
-                                "[schorl-native] ctl recentered mirror panel (pos=({:.2},{:.2},{:.2}), yaw={:.0} deg)",
+                                "[schorl-native] ctl recentered {} panel(s) (pos=({:.2},{:.2},{:.2}), yaw={:.0} deg)",
+                                layout.enabled_count(),
                                 head_anchor.pos.x,
                                 head_anchor.pos.y,
                                 head_anchor.pos.z,
                                 head_anchor.forward_yaw.to_degrees()
                             );
                             format!(
-                                "ok recentered width={panel_width_m:.2}m dist={panel_distance_m:.2}m\n"
+                                "ok recentered panels={} width={main_w:.2}m dist={:.2}m\n",
+                                layout.enabled_count(),
+                                layout.distance_m
                             )
                         }
-                        ["output", name] => {
-                            target_output = (*name).to_owned();
-                            worker.shutdown();
-                            worker = MirrorCaptureWorker::spawn(
-                                target_output.clone(),
-                                target_max_size,
-                                Arc::clone(&shared),
-                                Arc::clone(&capture_active),
+                        Ok(CtlCommand::SwitchOutput(name)) => {
+                            if let Some(p0) = layout.panels.first_mut() {
+                                p0.output = name.clone();
+                            }
+                            sync_mirror_topology(
+                                &layout,
+                                &mut runtimes,
+                                &mut mirror_atlas,
+                                &capture_active,
+                                &panel_count_atomic,
                             );
                             needs_keyframe = true;
                             frame_dirty = true;
-                            format!("ok switching mirror output to {target_output}\n")
+                            layout_dirty = true;
+                            format!("ok switching mirror output to {name}\n")
                         }
-                        ["size", w_str] => match w_str.parse::<f32>() {
-                            Ok(w) => {
-                                panel_width_m = w.clamp(0.60, 4.50);
-                                panel_size_m = mirror_panel_size(panel_width_m, enc_w, enc_h);
-                                layout_dirty = true;
-                                format!("ok size={:.2}x{:.2}m\n", panel_size_m[0], panel_size_m[1])
+                        Ok(CtlCommand::Size {
+                            width_m,
+                            distance_m,
+                        }) => {
+                            if let Some(p0) = layout.panels.first_mut() {
+                                p0.width_m = width_m;
                             }
-                            Err(_) => "err invalid width\n".to_owned(),
-                        },
-                        ["size", w_str, d_str] => match (w_str.parse::<f32>(), d_str.parse::<f32>())
-                        {
-                            (Ok(w), Ok(d)) => {
-                                panel_width_m = w.clamp(0.60, 4.50);
-                                panel_distance_m = d.clamp(0.55, 5.00);
-                                panel_size_m = mirror_panel_size(panel_width_m, enc_w, enc_h);
-                                let (p, q) = mirror_panel_pose(head_anchor, panel_distance_m);
-                                panel_pos = p;
-                                panel_quat = q;
-                                layout_dirty = true;
-                                format!(
-                                    "ok size={:.2}x{:.2}m dist={panel_distance_m:.2}m\n",
-                                    panel_size_m[0], panel_size_m[1]
-                                )
+                            if let Some(d) = distance_m {
+                                layout.distance_m = d;
                             }
-                            _ => "err invalid width/distance\n".to_owned(),
-                        },
-                        ["max-size", val] => {
-                            let parsed = if val.eq_ignore_ascii_case("native") {
-                                Ok(None)
-                            } else {
-                                parse_wxh(val, "max-size").map(Some)
-                            };
-                            match parsed {
-                                Ok(ms) => {
-                                    target_max_size = ms;
-                                    worker.shutdown();
-                                    worker = MirrorCaptureWorker::spawn(
-                                        target_output.clone(),
-                                        target_max_size,
-                                        Arc::clone(&shared),
-                                        Arc::clone(&capture_active),
-                                    );
-                                    needs_keyframe = true;
-                                    frame_dirty = true;
-                                    format!("ok max-size={target_max_size:?}\n")
-                                }
-                                Err(msg) => format!("err {msg}\n"),
-                            }
-                        }
-                        ["status"] => {
-                            let (out_n, back_n, frame_gen, cap_ms, conv_ms) = shared
-                                .lock()
-                                .map(|g| {
-                                    (
-                                        g.output_name.clone(),
-                                        g.backend.clone(),
-                                        g.generation,
-                                        g.last_capture_ms,
-                                        g.last_convert_ms,
-                                    )
-                                })
-                                .unwrap_or_default();
+                            layout_dirty = true;
+                            let sz = layout
+                                .panels
+                                .first()
+                                .map_or([width_m, width_m * 9.0 / 16.0], |p| p.size_m());
                             format!(
-                                "output={out_n} backend={back_n} encoder={} res={enc_w}x{enc_h} qp={} \
-                                 panel={:.2}x{:.2}m@{panel_distance_m:.2}m client={} \
-                                 cap_fps={latest_cap_fps:.1} enc_fps={latest_enc_fps:.1} \
-                                 disp_fps={latest_disp_fps:.1} dec_fps={latest_dec_fps:.1} gpu_ms={latest_gpu_ms:.2} \
-                                 gen={frame_gen} cap_ms={cap_ms:.1} conv_ms={conv_ms:.1}\n",
-                                encoder.backend().as_str(),
-                                encoder.qp(),
-                                panel_size_m[0],
-                                panel_size_m[1],
-                                client.is_some()
+                                "ok size={:.2}x{:.2}m dist={:.2}m\n",
+                                sz[0], sz[1], layout.distance_m
                             )
                         }
-                        _ => {
-                            "err unknown command (use: recenter | output <NAME|auto> | size <W> [DIST] | max-size <WxH|native> | status)\n"
-                                .to_owned()
+                        Ok(CtlCommand::MaxSize(ms)) => {
+                            if let Some(p0) = layout.panels.first_mut() {
+                                p0.max_size_override = ms;
+                            }
+                            sync_mirror_topology(
+                                &layout,
+                                &mut runtimes,
+                                &mut mirror_atlas,
+                                &capture_active,
+                                &panel_count_atomic,
+                            );
+                            needs_keyframe = true;
+                            frame_dirty = true;
+                            layout_dirty = true;
+                            format!("ok max-size={ms:?}\n")
                         }
+                        Ok(CtlCommand::Preset(preset)) => {
+                            grab = None;
+                            layout.apply_preset(preset);
+                            sync_mirror_topology(
+                                &layout,
+                                &mut runtimes,
+                                &mut mirror_atlas,
+                                &capture_active,
+                                &panel_count_atomic,
+                            );
+                            needs_keyframe = true;
+                            frame_dirty = true;
+                            layout_dirty = true;
+                            format!(
+                                "ok preset={} enabled={}\n",
+                                preset.as_str(),
+                                layout.enabled_count()
+                            )
+                        }
+                        Ok(CtlCommand::PanelSize { target, width_m }) => {
+                            if let Some(idx) = layout.find_panel(&target) {
+                                layout.panels[idx].width_m = width_m;
+                                let sz = layout.panels[idx].size_m();
+                                layout_dirty = true;
+                                format!(
+                                    "ok panel={} size={:.2}x{:.2}m\n",
+                                    layout.panels[idx].output, sz[0], sz[1]
+                                )
+                            } else {
+                                format!("err panel '{target}' not found\n")
+                            }
+                        }
+                        Ok(CtlCommand::PanelOffset { target, offset }) => {
+                            if let Some(idx) = layout.find_panel(&target) {
+                                layout.panels[idx].offset_m = offset;
+                                layout_dirty = true;
+                                format!(
+                                    "ok panel={} offset=({:.2},{:.2},{:.2})\n",
+                                    layout.panels[idx].output, offset.x, offset.y, offset.z
+                                )
+                            } else {
+                                format!("err panel '{target}' not found\n")
+                            }
+                        }
+                        Ok(CtlCommand::PanelAngle {
+                            target,
+                            yaw_deg,
+                            pitch_deg,
+                        }) => {
+                            if let Some(idx) = layout.find_panel(&target) {
+                                layout.panels[idx].yaw_deg = yaw_deg;
+                                layout.panels[idx].pitch_deg = pitch_deg;
+                                layout_dirty = true;
+                                format!(
+                                    "ok panel={} yaw={yaw_deg:.1} pitch={pitch_deg:.1}\n",
+                                    layout.panels[idx].output
+                                )
+                            } else {
+                                format!("err panel '{target}' not found\n")
+                            }
+                        }
+                        Ok(CtlCommand::PanelMaxSize { target, max_size }) => {
+                            if let Some(idx) = layout.find_panel(&target) {
+                                layout.panels[idx].max_size_override = max_size;
+                                sync_mirror_topology(
+                                    &layout,
+                                    &mut runtimes,
+                                    &mut mirror_atlas,
+                                    &capture_active,
+                                    &panel_count_atomic,
+                                );
+                                needs_keyframe = true;
+                                frame_dirty = true;
+                                layout_dirty = true;
+                                format!(
+                                    "ok panel={} max-size={max_size:?}\n",
+                                    layout.panels[idx].output
+                                )
+                            } else {
+                                format!("err panel '{target}' not found\n")
+                            }
+                        }
+                        Ok(CtlCommand::ResolutionMode(mode)) => {
+                            layout.resolution_mode = mode;
+                            sync_mirror_topology(
+                                &layout,
+                                &mut runtimes,
+                                &mut mirror_atlas,
+                                &capture_active,
+                                &panel_count_atomic,
+                            );
+                            needs_keyframe = true;
+                            frame_dirty = true;
+                            layout_dirty = true;
+                            format!("ok resolution-mode={}\n", mode.as_str())
+                        }
+                        Ok(CtlCommand::AddPanel(spec)) => match layout.add_panel(spec) {
+                            Ok(idx) => {
+                                let name = layout.panels[idx].output.clone();
+                                let role = layout.panels[idx].role.as_str();
+                                sync_mirror_topology(
+                                    &layout,
+                                    &mut runtimes,
+                                    &mut mirror_atlas,
+                                    &capture_active,
+                                    &panel_count_atomic,
+                                );
+                                needs_keyframe = true;
+                                frame_dirty = true;
+                                layout_dirty = true;
+                                format!(
+                                    "ok added panel={name} role={role} total={}\n",
+                                    layout.panels.len()
+                                )
+                            }
+                            Err(msg) => format!("err {msg}\n"),
+                        },
+                        Ok(CtlCommand::RemovePanel(target)) => match layout.remove_panel(&target) {
+                            Ok(removed) => {
+                                if grab.is_some_and(|g| g.window_id == removed.window_id) {
+                                    grab = None;
+                                }
+                                sync_mirror_topology(
+                                    &layout,
+                                    &mut runtimes,
+                                    &mut mirror_atlas,
+                                    &capture_active,
+                                    &panel_count_atomic,
+                                );
+                                needs_keyframe = true;
+                                frame_dirty = true;
+                                layout_dirty = true;
+                                format!(
+                                    "ok removed panel={} remaining={}\n",
+                                    removed.output,
+                                    layout.panels.len()
+                                )
+                            }
+                            Err(msg) => format!("err {msg}\n"),
+                        },
+                        Ok(CtlCommand::Status) => format_mirror_status(
+                            &layout,
+                            &runtimes,
+                            &mirror_atlas,
+                            &encoder,
+                            enc_w,
+                            enc_h,
+                            client.is_some(),
+                            latest_enc_fps,
+                            latest_disp_fps,
+                            latest_dec_fps,
+                            latest_gpu_ms,
+                        ),
+                        Err(msg) => format!("err {msg}\n"),
                     };
                     let _ = conn.write_all(reply.as_bytes());
                 }
@@ -968,12 +1432,14 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                     {
                         eprintln!("[schorl-native] client disconnected on shader push: {e}");
                         client = None;
+                        disconnected_at = Some(Instant::now());
+                        restore_fired_for_disconnect = false;
                     }
                 }
             }
         }
 
-        // 3. Accept incoming Quest 3 connection
+        // 3. Accept incoming Quest 3 connection (USB wired or Wi-Fi LAN)
         match listener.accept() {
             Ok((stream, peer)) => {
                 let _ = stream.set_nodelay(true);
@@ -984,14 +1450,15 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                         let rx = spawn_reader_thread(reader_stream);
                         eprintln!("[schorl-native] Quest 3 client connected from {peer}");
                         let mut connected = ConnectedClient { writer: stream, rx };
-                        // Push pure-black shader and explicitly disable shader cursor overlay
-                        // (real OS cursor is baked directly into the mirrored Hyprland stream).
                         let init_ok =
                             write_shader_source(&mut connected.writer, shader_id, &shader_src)
                                 .is_ok()
                                 && write_host_cursor(&mut connected.writer, 0, 0.5, 0.5, 0).is_ok();
                         if init_ok {
                             client = Some(connected);
+                            had_client_session = true;
+                            disconnected_at = None;
+                            restore_fired_for_disconnect = false;
                             layout_dirty = true;
                             needs_keyframe = true;
                             frame_dirty = true;
@@ -1033,15 +1500,18 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                         latest_disp_fps = tel.display_fps;
                         latest_dec_fps = tel.decode_fps;
                         latest_gpu_ms = tel.gpu_frame_ms;
+                        let primary_cap_fps =
+                            runtimes.first().map_or(0.0, |rt| rt.latest_cap_fps);
                         eprintln!(
-                            "[quest3] display={:.1} fps  decode={:.1} fps  host_cap={:.1} fps  host_enc={:.1} fps  frame={:.2} ms  drops={}  shader=#{}",
+                            "[quest3] display={:.1} fps  decode={:.1} fps  host_cap={:.1} fps  host_enc={:.1} fps  frame={:.2} ms  drops={}  shader=#{}  panels={}",
                             tel.display_fps,
                             tel.decode_fps,
-                            latest_cap_fps,
+                            primary_cap_fps,
                             latest_enc_fps,
                             tel.gpu_frame_ms,
                             tel.decode_drops,
-                            tel.active_shader_id
+                            tel.active_shader_id,
+                            layout.enabled_count()
                         );
                     }
                     Ok(Ok(None)) => {
@@ -1065,9 +1535,24 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
         if disconnect {
             client = None;
             grab = None;
+            disconnected_at = Some(Instant::now());
+            restore_fired_for_disconnect = false;
         }
 
-        // 5. Automatic mount/resume eye-level recenter + 0.65s settle recenter
+        // 4b. Automatic physical monitor restore after Quest disconnect grace window
+        if client.is_none()
+            && had_client_session
+            && !restore_fired_for_disconnect
+            && cfg.disconnect_restore_secs > 0
+            && let Some(cmd) = cfg.on_disconnect_cmd.as_deref()
+            && let Some(since) = disconnected_at
+            && since.elapsed() >= Duration::from_secs(cfg.disconnect_restore_secs)
+        {
+            restore_fired_for_disconnect = true;
+            run_disconnect_restore_hook(cmd);
+        }
+
+        // 5. Automatic mount/resume eye-level cockpit recenter + 0.65s settle recenter
         if let Some(hp) = head_event {
             let now = Instant::now();
             let resumed_after_gap = last_head_pose_at
@@ -1079,16 +1564,14 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
             };
             has_head_pose = true;
             if !initial_head_centered || resumed_after_gap {
-                let (p, q) = mirror_panel_pose(head_anchor, panel_distance_m);
-                panel_pos = p;
-                panel_quat = q;
                 initial_head_centered = true;
                 last_centered_anchor = Some(head_anchor);
                 settle_recenter_at = Some(now + Duration::from_millis(650));
                 settle_recenter_count = 0;
                 layout_dirty = true;
                 eprintln!(
-                    "[schorl-native] auto-centered Hyprland panel ({}, pos=({:.2},{:.2},{:.2}), yaw={:.0} deg)",
+                    "[schorl-native] auto-centered {} cockpit panel(s) ({}, pos=({:.2},{:.2},{:.2}), yaw={:.0} deg)",
+                    layout.enabled_count(),
                     if resumed_after_gap { "mount/resume" } else { "initial" },
                     head_anchor.pos.x,
                     head_anchor.pos.y,
@@ -1111,13 +1594,11 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                 dp > 0.08 || dyaw > 10.0f32.to_radians()
             });
             if drifted {
-                let (p, q) = mirror_panel_pose(head_anchor, panel_distance_m);
-                panel_pos = p;
-                panel_quat = q;
                 last_centered_anchor = Some(head_anchor);
                 layout_dirty = true;
                 eprintln!(
-                    "[schorl-native] settle-recentered Hyprland panel (pos=({:.2},{:.2},{:.2}), yaw={:.0} deg)",
+                    "[schorl-native] settle-recentered {} cockpit panel(s) (pos=({:.2},{:.2},{:.2}), yaw={:.0} deg)",
+                    layout.enabled_count(),
                     head_anchor.pos.x,
                     head_anchor.pos.y,
                     head_anchor.pos.z,
@@ -1134,152 +1615,263 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        // 6. Optional Quest controller panel adjustment (B/Y recenter, Grip+Stick move/resize)
-        for ctrl in ctrl_events {
-            let hand_idx = usize::from(ctrl.hand.min(1));
-            let prev = prev_buttons[hand_idx];
-            prev_buttons[hand_idx] = ctrl.buttons;
+        // 6. Quest controller multi-panel adjustment (B/Y recenter all, Grip+Stick move/resize hit panel)
+        if !ctrl_events.is_empty() {
+            let active_anchor = last_centered_anchor.unwrap_or(head_anchor);
+            let current_poses = layout.compute_world_poses(active_anchor);
+            for ctrl in ctrl_events {
+                let hand_idx = usize::from(ctrl.hand.min(1));
+                let prev = prev_buttons[hand_idx];
+                prev_buttons[hand_idx] = ctrl.buttons;
 
-            let origin = Vec3::new(ctrl.origin[0], ctrl.origin[1], ctrl.origin[2]);
-            let dir = normalize_vec3(Vec3::new(ctrl.dir[0], ctrl.dir[1], ctrl.dir[2]));
+                let origin = Vec3::new(ctrl.origin[0], ctrl.origin[1], ctrl.origin[2]);
+                let dir = normalize_vec3(Vec3::new(ctrl.dir[0], ctrl.dir[1], ctrl.dir[2]));
 
-            if (ctrl.buttons & BTN_SECONDARY) != 0 && (prev & BTN_SECONDARY) == 0 {
-                let anchor = if has_head_pose {
-                    head_anchor
-                } else {
-                    HeadAnchor {
-                        pos: Vec3::new(origin.x, (origin.y + 0.14).clamp(0.85, 2.0), origin.z),
-                        forward_yaw: dir.x.atan2(-dir.z),
-                    }
-                };
-                grab = None;
-                let (p, q) = mirror_panel_pose(anchor, panel_distance_m);
-                panel_pos = p;
-                panel_quat = q;
-                layout_dirty = true;
-            }
-
-            let grip_now = (ctrl.buttons & BTN_GRIP) != 0;
-            let grip_prev = (prev & BTN_GRIP) != 0;
-            if let Some((ghand, gdist, goff)) = grab.as_mut()
-                && *ghand == ctrl.hand
-            {
-                if !grip_now {
+                if (ctrl.buttons & BTN_SECONDARY) != 0 && (prev & BTN_SECONDARY) == 0 {
+                    let anchor = if has_head_pose {
+                        head_anchor
+                    } else {
+                        HeadAnchor {
+                            pos: Vec3::new(origin.x, (origin.y + 0.14).clamp(0.85, 2.0), origin.z),
+                            forward_yaw: dir.x.atan2(-dir.z),
+                        }
+                    };
                     grab = None;
-                    layout_dirty = true;
-                } else {
-                    if ctrl.stick[1].abs() > 0.15 {
-                        *gdist = (*gdist + ctrl.stick[1] * 0.03).clamp(0.55, 5.0);
-                        panel_distance_m = *gdist;
-                    }
-                    if ctrl.stick[0].abs() > 0.2 {
-                        panel_width_m =
-                            (panel_width_m * (1.0 + ctrl.stick[0] * 0.02)).clamp(0.60, 4.50);
-                        panel_size_m = mirror_panel_size(panel_width_m, enc_w, enc_h);
-                    }
-                    let target = Vec3::new(
-                        origin.x + dir.x * *gdist + goff.x,
-                        origin.y + dir.y * *gdist + goff.y,
-                        origin.z + dir.z * *gdist + goff.z,
-                    );
-                    panel_pos = target;
-                    let eye = if has_head_pose { head_anchor.pos } else { origin };
-                    let face_yaw = (eye.x - target.x).atan2(eye.z - target.z);
-                    panel_quat = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), face_yaw);
+                    last_centered_anchor = Some(anchor);
                     layout_dirty = true;
                 }
-            } else if grip_now
-                && !grip_prev
-                && grab.is_none()
-                && let Some((hit_t, _, _)) =
-                    ray_intersect_window(origin, dir, panel_pos, panel_quat, panel_size_m)
+
+                let grip_now = (ctrl.buttons & BTN_GRIP) != 0;
+                let grip_prev = (prev & BTN_GRIP) != 0;
+                if let Some(active_grab) = grab.as_mut()
+                    && active_grab.hand == ctrl.hand
+                {
+                    if !grip_now {
+                        grab = None;
+                        layout_dirty = true;
+                    } else if let Some(pidx) = layout
+                        .panels
+                        .iter()
+                        .position(|p| p.window_id == active_grab.window_id)
+                    {
+                        if ctrl.stick[1].abs() > 0.15 {
+                            active_grab.distance =
+                                (active_grab.distance + ctrl.stick[1] * 0.03).clamp(0.55, 5.0);
+                        }
+                        if ctrl.stick[0].abs() > 0.2 {
+                            layout.panels[pidx].width_m =
+                                (layout.panels[pidx].width_m * (1.0 + ctrl.stick[0] * 0.02))
+                                    .clamp(0.45, 4.50);
+                        }
+                        let target = Vec3::new(
+                            origin.x + dir.x * active_grab.distance + active_grab.offset.x,
+                            origin.y + dir.y * active_grab.distance + active_grab.offset.y,
+                            origin.z + dir.z * active_grab.distance + active_grab.offset.z,
+                        );
+                        layout.update_panel_from_world_grab(pidx, active_anchor, target);
+                        layout_dirty = true;
+                    }
+                } else if grip_now && !grip_prev && grab.is_none() {
+                    let mut best_hit: Option<(u32, f32, Vec3)> = None;
+                    for &(_, pose) in &current_poses {
+                        if let Some((hit_t, _, _)) =
+                            ray_intersect_window(origin, dir, pose.pos, pose.quat, pose.size_m)
+                            && best_hit.is_none_or(|b| hit_t < b.1)
+                        {
+                            best_hit = Some((pose.window_id, hit_t, pose.pos));
+                        }
+                    }
+                    if let Some((win_id, hit_t, win_pos)) = best_hit {
+                        let hit_pt = Vec3::new(
+                            origin.x + dir.x * hit_t,
+                            origin.y + dir.y * hit_t,
+                            origin.z + dir.z * hit_t,
+                        );
+                        grab = Some(MirrorGrab {
+                            window_id: win_id,
+                            hand: ctrl.hand,
+                            distance: hit_t,
+                            offset: win_pos.sub(hit_pt),
+                        });
+                        layout_dirty = true;
+                    }
+                }
+            }
+        }
+
+        // 7. Pull newly captured frames (zero-copy swap for single panel, planar YUV blit for multi)
+        let enabled_indices = layout.enabled_indices();
+        let multi_mode = enabled_indices.len() >= 2;
+        let mut any_frame_ready = false;
+
+        if !multi_mode {
+            if let Some(&pidx) = enabled_indices.first()
+                && let Some(rt) = runtimes.get_mut(pidx)
             {
-                let hit_pt = Vec3::new(
-                    origin.x + dir.x * hit_t,
-                    origin.y + dir.y * hit_t,
-                    origin.z + dir.z * hit_t,
+                let mut new_dims: Option<(u32, u32)> = None;
+                if let Ok(mut g) = rt.shared.lock() {
+                    if g.generation > 0 && g.width >= 16 && g.height >= 16 && !g.yuv420p.is_empty()
+                    {
+                        if !rt.frame_available {
+                            rt.frame_available = true;
+                            layout_dirty = true;
+                        }
+                        if g.generation != rt.seen_gen || single_local_yuv.is_empty() {
+                            new_dims = Some((g.width, g.height));
+                            // Zero-copy pointer swap (< 1us lock hold instead of 12.4MB memcpy)
+                            std::mem::swap(&mut single_local_yuv, &mut g.yuv420p);
+                            rt.seen_gen = g.generation;
+                            frame_dirty = true;
+                        }
+                    } else if !g.connected && rt.frame_available {
+                        rt.frame_available = false;
+                        layout_dirty = true;
+                    }
+                }
+                if let Some((nw, nh)) = new_dims {
+                    if layout.panels[pidx].pixel_w != nw || layout.panels[pidx].pixel_h != nh {
+                        layout.panels[pidx].pixel_w = nw;
+                        layout.panels[pidx].pixel_h = nh;
+                        layout_dirty = true;
+                    }
+                    if nw != enc_w || nh != enc_h {
+                        enc_w = nw;
+                        enc_h = nh;
+                        layout_dirty = true;
+                        needs_keyframe = true;
+                        encoder = start_encoder(&cfg, enc_w, enc_h)?;
+                        eprintln!(
+                            "[schorl-native] reconfigured mirror encoder -> {}x{} ({})",
+                            enc_w,
+                            enc_h,
+                            encoder.backend().as_str()
+                        );
+                    }
+                }
+                any_frame_ready = rt.frame_available && !single_local_yuv.is_empty();
+            }
+        } else {
+            // Ensure encoder matches fixed 16-aligned atlas dimensions (e.g. 3840x2160).
+            let (aw, ah) = (mirror_atlas.width(), mirror_atlas.height());
+            if enc_w != aw || enc_h != ah {
+                enc_w = aw;
+                enc_h = ah;
+                needs_keyframe = true;
+                layout_dirty = true;
+                encoder = start_encoder(&cfg, enc_w, enc_h)?;
+                eprintln!(
+                    "[schorl-native] reconfigured multi-panel atlas encoder -> {}x{} ({})",
+                    enc_w,
+                    enc_h,
+                    encoder.backend().as_str()
                 );
-                grab = Some((ctrl.hand, hit_t, panel_pos.sub(hit_pt)));
-                layout_dirty = true;
+            }
+
+            for (slot_idx, &pidx) in enabled_indices.iter().enumerate() {
+                if let Some(rt) = runtimes.get_mut(pidx) {
+                    let mut swapped_frame: Option<(u32, u32)> = None;
+                    let mut disconnected_now = false;
+                    if let Ok(mut g) = rt.shared.lock() {
+                        if g.generation > 0
+                            && g.width >= 16
+                            && g.height >= 16
+                            && !g.yuv420p.is_empty()
+                        {
+                            if !rt.frame_available {
+                                rt.frame_available = true;
+                                layout_dirty = true;
+                            }
+                            if g.generation != rt.seen_gen {
+                                std::mem::swap(&mut rt.scratch_yuv, &mut g.yuv420p);
+                                rt.seen_gen = g.generation;
+                                swapped_frame = Some((g.width, g.height));
+                            }
+                        } else if !g.connected && rt.frame_available {
+                            rt.frame_available = false;
+                            disconnected_now = true;
+                            layout_dirty = true;
+                        }
+                    }
+                    if disconnected_now {
+                        mirror_atlas.clear_slot(slot_idx);
+                        frame_dirty = true;
+                    }
+                    if let Some((sw, sh)) = swapped_frame {
+                        if layout.panels[pidx].pixel_w != sw || layout.panels[pidx].pixel_h != sh {
+                            layout.panels[pidx].pixel_w = sw;
+                            layout.panels[pidx].pixel_h = sh;
+                            layout_dirty = true;
+                        }
+                        if mirror_atlas.blit_yuv420p_slot(slot_idx, &rt.scratch_yuv, sw, sh) {
+                            layout_dirty = true;
+                        }
+                        frame_dirty = true;
+                    }
+                    if rt.frame_available {
+                        any_frame_ready = true;
+                    }
+                }
             }
         }
 
-        // 7. Snapshot latest captured frame & detect output resolution changes
-        if let Ok(g) = shared.lock()
-            && g.generation > 0
-            && g.width >= 16
-            && g.height >= 16
-            && !g.yuv420p.is_empty()
-        {
-            if !frame_available {
-                frame_available = true;
-                layout_dirty = true;
-            }
-            if g.generation != seen_gen || local_yuv.is_empty() {
-                if g.width != enc_w || g.height != enc_h {
-                    enc_w = g.width;
-                    enc_h = g.height;
-                    panel_size_m = mirror_panel_size(panel_width_m, enc_w, enc_h);
-                    layout_dirty = true;
-                    needs_keyframe = true;
-                    encoder = start_encoder(&cfg, enc_w, enc_h)?;
-                    eprintln!(
-                        "[schorl-native] reconfigured mirror encoder -> {}x{} ({})",
-                        enc_w,
-                        enc_h,
-                        encoder.backend().as_str()
-                    );
-                }
-                if local_yuv.len() != g.yuv420p.len() {
-                    local_yuv.resize(g.yuv420p.len(), 0);
-                }
-                local_yuv.copy_from_slice(&g.yuv420p);
-                seen_gen = g.generation;
-                frame_dirty = true;
-            }
-        }
-
-        // 8. Push single-panel SCENE_LAYOUT when pose/size/grab/resolution changes
+        // 8. Push multi-panel SCENE_LAYOUT whenever pose/size/grab/UV changes
         if layout_dirty
             && let Some(c) = client.as_mut()
         {
-            let mut flags = WIN_FLAG_FOCUSED;
-            if frame_available {
-                flags |= WIN_FLAG_MAPPED;
+            let active_anchor = last_centered_anchor.unwrap_or(head_anchor);
+            let poses = layout.compute_world_poses(active_anchor);
+            let mut entries = Vec::with_capacity(poses.len());
+            for (slot_idx, (pidx, pose)) in poses.into_iter().enumerate() {
+                let mapped = runtimes.get(pidx).is_some_and(|rt| rt.frame_available);
+                let mut flags = 0u32;
+                if pidx == 0 {
+                    flags |= WIN_FLAG_FOCUSED;
+                }
+                if mapped {
+                    flags |= WIN_FLAG_MAPPED;
+                }
+                if grab.is_some_and(|g| g.window_id == pose.window_id) {
+                    flags |= WIN_FLAG_GRABBED;
+                }
+                let uv_rect = if multi_mode {
+                    mirror_atlas
+                        .slot(slot_idx)
+                        .map_or([0.0, 0.0, 1.0, 1.0], |s| s.uv_rect)
+                } else {
+                    slot_uv_rect(enc_w, enc_h, 0, 0, enc_w, enc_h)
+                };
+                entries.push(SceneWindowEntry {
+                    window_id: pose.window_id,
+                    pos: [pose.pos.x, pose.pos.y, pose.pos.z],
+                    quat: [pose.quat.x, pose.quat.y, pose.quat.z, pose.quat.w],
+                    size_m: pose.size_m,
+                    uv_rect,
+                    flags,
+                    pixel_w: layout.panels[pidx].pixel_w,
+                    pixel_h: layout.panels[pidx].pixel_h,
+                });
             }
-            if grab.is_some() {
-                flags |= WIN_FLAG_GRABBED;
-            }
-            let uv_rect = [
-                0.5 / enc_w as f32,
-                0.5 / enc_h as f32,
-                (enc_w as f32 - 0.5) / enc_w as f32,
-                (enc_h as f32 - 0.5) / enc_h as f32,
-            ];
-            let entry = SceneWindowEntry {
-                window_id: 1,
-                pos: [panel_pos.x, panel_pos.y, panel_pos.z],
-                quat: [panel_quat.x, panel_quat.y, panel_quat.z, panel_quat.w],
-                size_m: panel_size_m,
-                uv_rect,
-                flags,
-                pixel_w: enc_w,
-                pixel_h: enc_h,
-            };
-            if let Err(e) = write_scene_layout(&mut c.writer, &[entry]) {
+            if let Err(e) = write_scene_layout(&mut c.writer, &entries) {
                 eprintln!("[schorl-native] layout write failed: {e}");
                 client = None;
+                disconnected_at = Some(Instant::now());
+                restore_fired_for_disconnect = false;
             } else {
                 layout_dirty = false;
             }
         }
 
-        // 9. Encode & push VIDEO_FRAME (damage-driven: 0% CPU when static, tail-flushes last cursor pos)
-        if frame_available
-            && !local_yuv.is_empty()
+        // 9. Encode & push VIDEO_FRAME (damage-driven: 0% CPU when static, 60-90Hz when active)
+        let mut did_work = false;
+        let encode_min_interval = if encoder.backend() == EncoderBackend::Vaapi {
+            Duration::from_millis(9)
+        } else {
+            Duration::from_millis(14)
+        };
+        if any_frame_ready
             && let Some(c) = client.as_mut()
         {
-            let interval_ok = last_encode.elapsed() >= Duration::from_millis(12);
+            let interval_ok = last_encode.elapsed() >= encode_min_interval;
             let flush_tail = needs_tail_flush && !frame_dirty && interval_ok;
             if needs_keyframe || (frame_dirty && interval_ok) || flush_tail {
                 let was_dirty = frame_dirty || needs_keyframe;
@@ -1289,29 +1881,51 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     needs_keyframe = false;
                 }
-                match encoder.encode_yuv420p(&local_yuv) {
-                    Ok(unit) => {
-                        frame_dirty = false;
-                        needs_tail_flush = was_dirty;
-                        last_encode = Instant::now();
-                        stat_enc_frames += 1;
-                        frame_seq = frame_seq.wrapping_add(1);
-                        let pts_us = started.elapsed().as_micros() as u64;
-                        if let Err(e) = write_video_frame(
-                            &mut c.writer,
-                            enc_w as u16,
-                            enc_h as u16,
-                            frame_seq,
-                            pts_us,
-                            unit.is_keyframe,
-                            &unit.annex_b,
-                        ) {
-                            eprintln!("[schorl-native] video write failed: {e}");
-                            client = None;
+                let yuv_slice: &[u8] = if multi_mode {
+                    mirror_atlas.yuv420p()
+                } else {
+                    &single_local_yuv
+                };
+                let encoded = match encoder.encode_yuv420p(yuv_slice) {
+                    Ok(u) => Some(u),
+                    Err(e) if encoder.backend() == EncoderBackend::Vaapi => {
+                        eprintln!("[schorl-native] h264_vaapi encode error ({e})");
+                        if let Some((new_enc, u)) =
+                            fallback_encoder_after_vaapi_error(&cfg, enc_w, enc_h, yuv_slice)
+                        {
+                            encoder = new_enc;
+                            Some(u)
+                        } else {
+                            None
                         }
                     }
                     Err(e) => {
                         eprintln!("[schorl-native] mirror encode error: {e}");
+                        None
+                    }
+                };
+                if let Some(unit) = encoded {
+                    did_work = true;
+                    frame_dirty = false;
+                    mirror_atlas.clear_dirty();
+                    needs_tail_flush = was_dirty;
+                    last_encode = Instant::now();
+                    stat_enc_frames += 1;
+                    frame_seq = frame_seq.wrapping_add(1);
+                    let pts_us = started.elapsed().as_micros() as u64;
+                    if let Err(e) = write_video_frame(
+                        &mut c.writer,
+                        enc_w as u16,
+                        enc_h as u16,
+                        frame_seq,
+                        pts_us,
+                        unit.is_keyframe,
+                        &unit.annex_b,
+                    ) {
+                        eprintln!("[schorl-native] video write failed: {e}");
+                        client = None;
+                        disconnected_at = Some(Instant::now());
+                        restore_fired_for_disconnect = false;
                     }
                 }
             }
@@ -1321,16 +1935,131 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
 
         let stat_dt = stat_window_start.elapsed().as_secs_f32();
         if stat_dt >= 1.0 {
-            let cap_now = shared.lock().map(|g| g.capture_count).unwrap_or(0);
-            latest_cap_fps = (cap_now.saturating_sub(stat_cap_start_count) as f32) / stat_dt;
+            for rt in &mut runtimes {
+                let cap_now = rt.shared.lock().map(|g| g.capture_count).unwrap_or(0);
+                rt.latest_cap_fps = (cap_now.saturating_sub(rt.stat_cap_start) as f32) / stat_dt;
+                rt.stat_cap_start = cap_now;
+            }
             latest_enc_fps = (stat_enc_frames as f32) / stat_dt;
-            stat_cap_start_count = cap_now;
             stat_enc_frames = 0;
             stat_window_start = Instant::now();
         }
 
-        thread::sleep(Duration::from_millis(2));
+        if !did_work {
+            thread::sleep(Duration::from_millis(1));
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_mirror_status(
+    layout: &CockpitLayout,
+    runtimes: &[MirrorPanelRuntime],
+    atlas: &MirrorAtlas,
+    encoder: &NativeH264Encoder,
+    enc_w: u32,
+    enc_h: u32,
+    client_connected: bool,
+    enc_fps: f32,
+    disp_fps: f32,
+    dec_fps: f32,
+    gpu_ms: f32,
+) -> String {
+    let enabled_indices = layout.enabled_indices();
+    let multi_mode = enabled_indices.len() >= 2;
+    let p0_sz = layout
+        .panels
+        .first()
+        .map_or([DEFAULT_MAIN_WIDTH_M, DEFAULT_MAIN_WIDTH_M * 9.0 / 16.0], |p| {
+            p.size_m()
+        });
+    let (out0, back0, gen0, cap_ms0, conv_ms0, cap_fps0) = runtimes
+        .first()
+        .map(|rt| {
+            let (o, b, g, cm, cvm) = rt
+                .shared
+                .lock()
+                .map(|s| {
+                    (
+                        s.output_name.clone(),
+                        s.backend.clone(),
+                        s.generation,
+                        s.last_capture_ms,
+                        s.last_convert_ms,
+                    )
+                })
+                .unwrap_or_default();
+            (o, b, g, cm, cvm, rt.latest_cap_fps)
+        })
+        .unwrap_or_default();
+
+    let mut out = format!(
+        "mode={} preset={} res_mode={} panels={} output={out0} backend={back0} encoder={} res={enc_w}x{enc_h} qp={} \
+         max_bitrate={:?} panel={:.2}x{:.2}m@{:.2}m client={client_connected} \
+         cap_fps={cap_fps0:.1} enc_fps={enc_fps:.1} disp_fps={disp_fps:.1} dec_fps={dec_fps:.1} \
+         gpu_ms={gpu_ms:.2} gen={gen0} cap_ms={cap_ms0:.1} conv_ms={conv_ms0:.1}\n",
+        if multi_mode { "multi" } else { "single" },
+        layout.preset.as_str(),
+        layout.resolution_mode.as_str(),
+        layout.enabled_count(),
+        encoder.backend().as_str(),
+        encoder.qp(),
+        encoder.max_bitrate_mbps(),
+        p0_sz[0],
+        p0_sz[1],
+        layout.distance_m,
+    );
+
+    if layout.panels.len() > 1 {
+        for (idx, panel) in layout.panels.iter().enumerate() {
+            let slot_desc = if !panel.enabled {
+                "disabled".to_owned()
+            } else if multi_mode {
+                let slot_pos = enabled_indices.iter().position(|&ei| ei == idx).unwrap_or(0);
+                atlas.slot(slot_pos).map_or_else(
+                    || "none".to_owned(),
+                    |s| {
+                        format!(
+                            "{},{}@{}x{}(max={}x{})",
+                            s.dst_x, s.dst_y, s.copy_w, s.copy_h, s.budget_w, s.budget_h
+                        )
+                    },
+                )
+            } else {
+                format!("0,0@{enc_w}x{enc_h}")
+            };
+            let (conn, back, cap_ms, conv_ms, cap_fps) = runtimes
+                .get(idx)
+                .map(|rt| {
+                    let (c, b, cm, cvm) = rt
+                        .shared
+                        .lock()
+                        .map(|s| (s.connected, s.backend.clone(), s.last_capture_ms, s.last_convert_ms))
+                        .unwrap_or_default();
+                    (c, b, cm, cvm, rt.latest_cap_fps)
+                })
+                .unwrap_or_default();
+            let sz = panel.size_m();
+            out.push_str(&format!(
+                "panel[{}] id={} output={} role={} enabled={} connected={} backend={back} \
+                 res={}x{} atlas={slot_desc} size={:.2}x{:.2}m yaw={:.1} pitch={:.1} \
+                 cap_fps={cap_fps:.1} cap_ms={cap_ms:.1} conv_ms={conv_ms:.1}\n",
+                idx + 1,
+                panel.window_id,
+                panel.output,
+                panel.role.as_str(),
+                panel.enabled,
+                conn,
+                panel.pixel_w,
+                panel.pixel_h,
+                sz[0],
+                sz[1],
+                panel.yaw_deg,
+                panel.pitch_deg,
+            ));
+        }
+    }
+    out
 }
 
 fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
@@ -1366,13 +2095,27 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = TcpListener::bind(&cfg.bind)?;
     listener.set_nonblocking(true)?;
+    let local_addr = listener.local_addr()?;
     eprintln!(
-        "[schorl-native] listening for Quest 3 native client on tcp://{}",
-        listener.local_addr()?
+        "[schorl-native] listening for Quest 3 native client on tcp://{local_addr}"
     );
     eprintln!(
         "[schorl-native] USB shortcut: adb -s <QUEST_SERIAL> reverse tcp:{DEFAULT_PORT} tcp:{DEFAULT_PORT}"
     );
+
+    let window_count_atomic = Arc::new(AtomicUsize::new(0));
+    let _discovery_beacon = if let Some(dport) = cfg.discovery_port
+        && should_advertise_lan(&cfg.bind)
+    {
+        Some(LanDiscoveryBeacon::spawn(
+            local_addr.port(),
+            dport,
+            "compositor",
+            Arc::clone(&window_count_atomic),
+        ))
+    } else {
+        None
+    };
 
     let mut atlas = WindowAtlas::new(cfg.atlas_w, cfg.atlas_h);
     let mut encoder = start_encoder(&cfg, atlas.width(), atlas.height())?;
@@ -1636,6 +2379,7 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
             .collect();
 
         // Remove closed windows
+        window_count_atomic.store(active_ids.len(), Ordering::Relaxed);
         let before_len = windows.len();
         windows.retain(|id, _| active_ids.contains(id));
         if windows.len() != before_len {
@@ -2306,4 +3050,75 @@ fn build_layout_entries(
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn cli_preserves_single_mirror_output_backwards_compatibility() {
+        let cfg = parse_args_from(args(&[
+            "--bind",
+            "127.0.0.1:27189",
+            "--mirror-output",
+            "HDMI-A-1",
+            "--panel-width",
+            "2.35",
+            "--panel-distance",
+            "1.45",
+            "--max-size",
+            "2560x1440",
+        ]))
+        .expect("parse single");
+        assert_eq!(cfg.mirror_panels.len(), 1);
+        assert_eq!(cfg.mirror_panels[0].output, "HDMI-A-1");
+        assert_eq!(cfg.mirror_panels[0].max_size, Some((2560, 1440)));
+        assert_eq!(cfg.resolved_max_bitrate_mbps(), None);
+    }
+
+    #[test]
+    fn cli_parses_multi_panel_cockpit_and_wifi_options() {
+        let cfg = parse_args_from(args(&[
+            "--bind",
+            "0.0.0.0:27189",
+            "--encoder",
+            "auto",
+            "--mirror-panel",
+            "SCHORL-MAIN:center:2560x1440",
+            "--mirror-panel",
+            "SCHORL-SIDE:right:1264x710",
+            "--mirror-panel",
+            "SCHORL-BOTTOM:bottom:1920x704",
+            "--cockpit-preset",
+            "cockpit-right",
+            "--resolution-mode",
+            "balanced",
+            "--on-disconnect-cmd",
+            "echo restore",
+            "--disconnect-restore-secs",
+            "12",
+        ]))
+        .expect("parse multi");
+        assert_eq!(cfg.mirror_panels.len(), 3);
+        assert_eq!(cfg.mirror_panels[0].role, Some(PanelRole::Center));
+        assert_eq!(cfg.mirror_panels[1].role, Some(PanelRole::Right));
+        assert_eq!(cfg.mirror_panels[2].role, Some(PanelRole::Bottom));
+        assert_eq!(cfg.cockpit_preset, Some(CockpitPreset::CockpitRight));
+        assert_eq!(cfg.resolved_max_bitrate_mbps(), Some(DEFAULT_WIFI_MAX_BITRATE_MBPS));
+        assert_eq!(cfg.on_disconnect_cmd.as_deref(), Some("echo restore"));
+        assert_eq!(cfg.disconnect_restore_secs, 12);
+    }
+
+    #[test]
+    fn cli_rejects_invalid_mirror_panel_and_encoder() {
+        assert!(parse_args_from(args(&["--mirror-panel", "HDMI-A-1:bogus"])).is_err());
+        assert!(parse_args_from(args(&["--encoder", "unknown"])).is_err());
+        assert!(parse_args_from(args(&["--resolution-mode", "bad"])).is_err());
+        assert!(parse_args_from(args(&["--cockpit-preset", "bad"])).is_err());
+    }
 }

@@ -24,11 +24,35 @@ scripts/run-quest-native.sh
 - 対象はシリアル `2G0YC...`（Quest 3）のみ。TouchDeck タブレット（`R5GL13CQFSJ`）には一切触れません。
 - TouchDeck の VCN 3.1.2 と競合しないよう、既定で CPU エンコーダ（`libx264` BT.709 `CRF 16`）を使用します。
 - 実行中のライブ制御（リセンター・モニタ切替・サイズ変更・状態確認）：
-  - `target/release/schorl-native --ctl recenter` — 目の前正面（アイレベル）へ即時リセンター
-  - `target/release/schorl-native --ctl output DP-1`（または `HDMI-A-1`） — ミラー対象 Hyprland モニタを即時切替
-  - `target/release/schorl-native --ctl size 2.5 1.45` — パネル幅(m)と距離(m)を即時変更
-  - `target/release/schorl-native --ctl max-size 2560x1440`（または `native`） — 配信解像度上限の即時切替
-  - `target/release/schorl-native --ctl status` — 現在の解像度・FPS・接続状態を表示
+  - `target/release/schorl-native --ctl recenter` — 全パネルの相対立体配置を保ったまま目の前正面へ即時リセンター
+  - `target/release/schorl-native --ctl output DP-1`（または `HDMI-A-1`） — メインミラー対象 Hyprland モニタを即時切替
+  - `target/release/schorl-native --ctl size 2.5 1.45` — メインパネル幅(m)とコックピット距離(m)を即時変更
+  - `target/release/schorl-native --ctl max-size 2560x1440`（または `native`） — メイン配信解像度上限の即時切替
+  - `target/release/schorl-native --ctl preset cockpit-right|cockpit-left|dual-side|single` — 立体配置プリセット切替
+  - `target/release/schorl-native --ctl panel-size <PANEL> <W>` / `panel-offset <PANEL> <DX> <DY> <DZ>|reset` / `panel-angle <PANEL> <YAW> <PITCH>` / `panel-max-size <PANEL> <WxH|auto>` — 個別パネル調整
+  - `target/release/schorl-native --ctl resolution-mode balanced|main-priority` — 4K アトラス解像度配分切替
+  - `target/release/schorl-native --ctl add-panel <OUTPUT[:ROLE][:WxH]>` / `remove-panel <PANEL>` — 実行中の仮想モニタ動的追加・削除
+  - `target/release/schorl-native --ctl status` — 全パネル一覧・アトラス領域・エンコーダ・FPS・接続状態を表示
+- **マルチ仮想モニタ立体コックピット（正面 2K ＋ 片側 YouTube ＋ 下段ターミナル）**:
+  - 通常起動（物理 `HDMI-A-1` を残しつつ仮想モニタ追加）:
+    ```bash
+    scripts/schorl-cockpit.sh up --side right
+    ```
+  - 省 GPU / 2K 仮想メインモード（Quest オン中は物理 `HDMI-A-1` のみ非表示にして 2K `SCHORL-MAIN` へ集約、オフ・切断・クラッシュ時に 4K `HDMI-A-1` へ自動復帰。`DP-1` プロジェクター接続時は既定で `DP-1` を右パネルに統一ミラーし、`DP-*` には一切触れず保護）:
+    ```bash
+    scripts/schorl-cockpit.sh up --hide-physical --side right
+    ```
+  - 右パネルを任意の出力で明示上書きする場合（`--side-output auto|virtual|<NAME>`）:
+    ```bash
+    scripts/schorl-cockpit.sh up --side-output DP-2 --side right
+    ```
+  - 元へ戻す（1 コマンド復帰）:
+    ```bash
+    scripts/schorl-cockpit.sh down
+    ```
+- **USB ↔ Wi-Fi シームレス接続**:
+  - ホストが `--bind 0.0.0.0:27189` で起動すると LAN UDP `27190` へ自動検出ビーコンを送出します。
+  - Quest 3 アプリは起動時にまず `127.0.0.1:27189`（USB `adb reverse`）へ接続を試み、未接続なら保存済み LAN IP / UDP 自動検出へ自動フォールバックします（LAN から TCP `27189` への着信許可が必要）。
 - 旧マルチウィンドウ nested compositor モードを使いたい場合は `SCHORL_MODE=compositor scripts/run-quest-native.sh` を指定します。
 
 ## 環境変数オプション
