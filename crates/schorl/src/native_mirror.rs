@@ -1273,71 +1273,85 @@ fn convert_1to1_slice(
         if s1_off + x1 * 4 > src.len() {
             break;
         }
-        let s0 = &src[s0_off..s0_off + x1 * 4];
-        let s1 = &src[s1_off..s1_off + x1 * 4];
-        let y0_off = rel_y * dw;
-        let y1_off = (rel_y + 1) * dw;
-        let uv_off = (rel_y / 2) * uv_w;
+        let s0 = &src[s0_off + x0 * 4..s0_off + x1 * 4];
+        let s1 = &src[s1_off + x0 * 4..s1_off + x1 * 4];
+        let pairs = (x1 - x0) / 2;
+        let (y0_full, y1_full) = y_chunk[rel_y * dw..(rel_y + 2) * dw].split_at_mut(dw);
+        let y0_row = &mut y0_full[x0..x1];
+        let y1_row = &mut y1_full[x0..x1];
+        let uv_off = (rel_y / 2) * uv_w + x0 / 2;
+        let u_row = &mut u_chunk[uv_off..uv_off + pairs];
+        let v_row = &mut v_chunk[uv_off..uv_off + pairs];
 
         if is_bgra {
-            for x in (x0..x1).step_by(2) {
-                let p0 = x * 4;
-                let p1 = p0 + 4;
-                let r00 = s0[p0 + 2] as i32;
-                let g00 = s0[p0 + 1] as i32;
-                let b00 = s0[p0] as i32;
-                let r01 = s0[p1 + 2] as i32;
-                let g01 = s0[p1 + 1] as i32;
-                let b01 = s0[p1] as i32;
-                let r10 = s1[p0 + 2] as i32;
-                let g10 = s1[p0 + 1] as i32;
-                let b10 = s1[p0] as i32;
-                let r11 = s1[p1 + 2] as i32;
-                let g11 = s1[p1 + 1] as i32;
-                let b11 = s1[p1] as i32;
+            for (((((c0, c1), dy0), dy1), du), dv) in s0
+                .chunks_exact(8)
+                .zip(s1.chunks_exact(8))
+                .zip(y0_row.chunks_exact_mut(2))
+                .zip(y1_row.chunks_exact_mut(2))
+                .zip(u_row.iter_mut())
+                .zip(v_row.iter_mut())
+            {
+                let b00 = c0[0] as i32;
+                let g00 = c0[1] as i32;
+                let r00 = c0[2] as i32;
+                let b01 = c0[4] as i32;
+                let g01 = c0[5] as i32;
+                let r01 = c0[6] as i32;
+                let b10 = c1[0] as i32;
+                let g10 = c1[1] as i32;
+                let r10 = c1[2] as i32;
+                let b11 = c1[4] as i32;
+                let g11 = c1[5] as i32;
+                let r11 = c1[6] as i32;
 
-                y_chunk[y0_off + x] = rgb_to_y_bt709(r00, g00, b00);
-                y_chunk[y0_off + x + 1] = rgb_to_y_bt709(r01, g01, b01);
-                y_chunk[y1_off + x] = rgb_to_y_bt709(r10, g10, b10);
-                y_chunk[y1_off + x + 1] = rgb_to_y_bt709(r11, g11, b11);
+                dy0[0] = rgb_to_y_bt709(r00, g00, b00);
+                dy0[1] = rgb_to_y_bt709(r01, g01, b01);
+                dy1[0] = rgb_to_y_bt709(r10, g10, b10);
+                dy1[1] = rgb_to_y_bt709(r11, g11, b11);
 
                 let (u, v) = rgb_to_uv_bt709(
                     (r00 + r01 + r10 + r11 + 2) >> 2,
                     (g00 + g01 + g10 + g11 + 2) >> 2,
                     (b00 + b01 + b10 + b11 + 2) >> 2,
                 );
-                u_chunk[uv_off + x / 2] = u;
-                v_chunk[uv_off + x / 2] = v;
+                *du = u;
+                *dv = v;
             }
         } else {
-            for x in (x0..x1).step_by(2) {
-                let p0 = x * 4;
-                let p1 = p0 + 4;
-                let r00 = s0[p0] as i32;
-                let g00 = s0[p0 + 1] as i32;
-                let b00 = s0[p0 + 2] as i32;
-                let r01 = s0[p1] as i32;
-                let g01 = s0[p1 + 1] as i32;
-                let b01 = s0[p1 + 2] as i32;
-                let r10 = s1[p0] as i32;
-                let g10 = s1[p0 + 1] as i32;
-                let b10 = s1[p0 + 2] as i32;
-                let r11 = s1[p1] as i32;
-                let g11 = s1[p1 + 1] as i32;
-                let b11 = s1[p1 + 2] as i32;
+            for (((((c0, c1), dy0), dy1), du), dv) in s0
+                .chunks_exact(8)
+                .zip(s1.chunks_exact(8))
+                .zip(y0_row.chunks_exact_mut(2))
+                .zip(y1_row.chunks_exact_mut(2))
+                .zip(u_row.iter_mut())
+                .zip(v_row.iter_mut())
+            {
+                let r00 = c0[0] as i32;
+                let g00 = c0[1] as i32;
+                let b00 = c0[2] as i32;
+                let r01 = c0[4] as i32;
+                let g01 = c0[5] as i32;
+                let b01 = c0[6] as i32;
+                let r10 = c1[0] as i32;
+                let g10 = c1[1] as i32;
+                let b10 = c1[2] as i32;
+                let r11 = c1[4] as i32;
+                let g11 = c1[5] as i32;
+                let b11 = c1[6] as i32;
 
-                y_chunk[y0_off + x] = rgb_to_y_bt709(r00, g00, b00);
-                y_chunk[y0_off + x + 1] = rgb_to_y_bt709(r01, g01, b01);
-                y_chunk[y1_off + x] = rgb_to_y_bt709(r10, g10, b10);
-                y_chunk[y1_off + x + 1] = rgb_to_y_bt709(r11, g11, b11);
+                dy0[0] = rgb_to_y_bt709(r00, g00, b00);
+                dy0[1] = rgb_to_y_bt709(r01, g01, b01);
+                dy1[0] = rgb_to_y_bt709(r10, g10, b10);
+                dy1[1] = rgb_to_y_bt709(r11, g11, b11);
 
                 let (u, v) = rgb_to_uv_bt709(
                     (r00 + r01 + r10 + r11 + 2) >> 2,
                     (g00 + g01 + g10 + g11 + 2) >> 2,
                     (b00 + b01 + b10 + b11 + 2) >> 2,
                 );
-                u_chunk[uv_off + x / 2] = u;
-                v_chunk[uv_off + x / 2] = v;
+                *du = u;
+                *dv = v;
             }
         }
     }
@@ -1410,26 +1424,30 @@ pub fn convert_full_to_yuv420p(
             v_rest = v_tail;
 
             scope.spawn(move || {
+                let sw_i = src_w as usize;
+                let sh_i = src_h as usize;
+                let scale_x_fp = ((src_w as u64) << 16) / (dw as u64);
+                let scale_y_fp = ((src_h as u64) << 16) / (dh as u64);
                 for rel_y in (0..rows).step_by(2) {
                     let dy0 = cur_y + rel_y;
                     let dy1 = dy0 + 1;
-                    let mut sy0 = ((dy0 as u64) * (src_h as u64) / (dh as u64)) as usize;
-                    let mut sy1 = ((dy1 as u64) * (src_h as u64) / (dh as u64)) as usize;
-                    if y_invert {
-                        sy0 = (src_h as usize).saturating_sub(1).saturating_sub(sy0);
-                        sy1 = (src_h as usize).saturating_sub(1).saturating_sub(sy1);
-                    }
+                    let fy0 = (dy0 as u64) * scale_y_fp + (scale_y_fp >> 1);
+                    let fy1 = (dy1 as u64) * scale_y_fp + (scale_y_fp >> 1);
                     let y0_off = rel_y * dw;
                     let y1_off = (rel_y + 1) * dw;
                     let uv_off = (rel_y / 2) * uv_w;
 
                     for dx in (0..dw).step_by(2) {
-                        let sx0 = ((dx as u64) * (src_w as u64) / (dw as u64)) as usize;
-                        let sx1 = (((dx + 1) as u64) * (src_w as u64) / (dw as u64)) as usize;
-                        let (r00, g00, b00) = sample_px(src, stride, sx0, sy0, is_bgra);
-                        let (r01, g01, b01) = sample_px(src, stride, sx1, sy0, is_bgra);
-                        let (r10, g10, b10) = sample_px(src, stride, sx0, sy1, is_bgra);
-                        let (r11, g11, b11) = sample_px(src, stride, sx1, sy1, is_bgra);
+                        let fx0 = (dx as u64) * scale_x_fp + (scale_x_fp >> 1);
+                        let fx1 = ((dx + 1) as u64) * scale_x_fp + (scale_x_fp >> 1);
+                        let (r00, g00, b00) =
+                            sample_px_bilinear(src, stride, sw_i, sh_i, fx0, fy0, is_bgra, y_invert);
+                        let (r01, g01, b01) =
+                            sample_px_bilinear(src, stride, sw_i, sh_i, fx1, fy0, is_bgra, y_invert);
+                        let (r10, g10, b10) =
+                            sample_px_bilinear(src, stride, sw_i, sh_i, fx0, fy1, is_bgra, y_invert);
+                        let (r11, g11, b11) =
+                            sample_px_bilinear(src, stride, sw_i, sh_i, fx1, fy1, is_bgra, y_invert);
 
                         y_chunk[y0_off + dx] = rgb_to_y_bt709(r00, g00, b00);
                         y_chunk[y0_off + dx + 1] = rgb_to_y_bt709(r01, g01, b01);
@@ -1449,6 +1467,58 @@ pub fn convert_full_to_yuv420p(
             cur_y = next_y;
         }
     });
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn sample_px_bilinear(
+    src: &[u8],
+    stride: usize,
+    src_w: usize,
+    src_h: usize,
+    fx_fp: u64,
+    fy_fp: u64,
+    is_bgra: bool,
+    y_invert: bool,
+) -> (i32, i32, i32) {
+    // Center-aligned 16.16 fixed-point bilinear filter for crisp downscaled text.
+    let cx = fx_fp.saturating_sub(32768);
+    let cy = fy_fp.saturating_sub(32768);
+    let x0 = ((cx >> 16) as usize).min(src_w.saturating_sub(1));
+    let y0_raw = ((cy >> 16) as usize).min(src_h.saturating_sub(1));
+    let x1 = (x0 + 1).min(src_w.saturating_sub(1));
+    let y1_raw = (y0_raw + 1).min(src_h.saturating_sub(1));
+    let wx = ((cx >> 8) & 0xFF) as i32;
+    let wy = ((cy >> 8) & 0xFF) as i32;
+    let iwx = 256 - wx;
+    let iwy = 256 - wy;
+
+    let (y0, y1) = if y_invert {
+        (
+            src_h.saturating_sub(1).saturating_sub(y0_raw),
+            src_h.saturating_sub(1).saturating_sub(y1_raw),
+        )
+    } else {
+        (y0_raw, y1_raw)
+    };
+
+    let (r00, g00, b00) = sample_px(src, stride, x0, y0, is_bgra);
+    let (r01, g01, b01) = sample_px(src, stride, x1, y0, is_bgra);
+    let (r10, g10, b10) = sample_px(src, stride, x0, y1, is_bgra);
+    let (r11, g11, b11) = sample_px(src, stride, x1, y1, is_bgra);
+
+    let r0 = (r00 * iwx + r01 * wx + 128) >> 8;
+    let r1 = (r10 * iwx + r11 * wx + 128) >> 8;
+    let g0 = (g00 * iwx + g01 * wx + 128) >> 8;
+    let g1 = (g10 * iwx + g11 * wx + 128) >> 8;
+    let b0 = (b00 * iwx + b01 * wx + 128) >> 8;
+    let b1 = (b10 * iwx + b11 * wx + 128) >> 8;
+
+    (
+        (r0 * iwy + r1 * wy + 128) >> 8,
+        (g0 * iwy + g1 * wy + 128) >> 8,
+        (b0 * iwy + b1 * wy + 128) >> 8,
+    )
 }
 
 #[inline(always)]
@@ -1540,5 +1610,26 @@ mod tests {
         assert_eq!(yuv[(4 * w + 4) as usize], 235);
         assert_eq!(yuv[(7 * w + 7) as usize], 235);
         assert_eq!(yuv[(8 * w + 8) as usize], BT709_BLACK_Y);
+    }
+
+    #[test]
+    fn bilinear_downscale_produces_smooth_luma_without_oob() {
+        // 16x16 white-on-left / black-on-right image downscaled to 8x8
+        let (sw, sh) = (16u32, 16u32);
+        let (dw, dh) = (8u32, 8u32);
+        let mut src = vec![0u8; (sw * sh * 4) as usize];
+        for y in 0..sh {
+            for x in 0..(sw / 2) {
+                let off = ((y * sw + x) * 4) as usize;
+                src[off..off + 4].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+            }
+        }
+        let mut yuv = vec![0u8; (dw * dh * 3 / 2) as usize];
+        convert_full_to_yuv420p(&src, sw, sh, sw * 4, true, false, &mut yuv, dw, dh);
+        assert_eq!(yuv[0], 235, "left half should remain BT.709 white");
+        assert_eq!(yuv[7], BT709_BLACK_Y, "right half should remain BT.709 black");
+        // Verify neutral chroma on monochrome content
+        let y_len = (dw * dh) as usize;
+        assert!(yuv[y_len..].iter().all(|&c| c == BT709_NEUTRAL_UV));
     }
 }

@@ -1,7 +1,9 @@
 package dev.minamorl.schorl.quest
 
 import android.app.Activity
+import android.content.Context
 import android.graphics.SurfaceTexture
+import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -13,6 +15,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 class MainActivity : Activity() {
     companion object {
         private const val TAG = "SchorlQuestActivity"
+        private const val PREFS_NAME = "schorl_conn"
+        private const val KEY_LAST_LAN_HOST = "last_lan_host"
+        private const val KEY_LAST_LAN_PORT = "last_lan_port"
 
         init {
             System.loadLibrary("openxr_loader")
@@ -22,6 +27,7 @@ class MainActivity : Activity() {
 
     private var surfaceTexture: SurfaceTexture? = null
     private var decoderSurface: Surface? = null
+    private var multicastLock: WifiManager.MulticastLock? = null
     private val frameAvailable = AtomicBoolean(false)
 
     private lateinit var decoder: AtlasVideoDecoder
@@ -31,10 +37,22 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        val host = intent?.getStringExtra("host") ?: "127.0.0.1"
+        val explicitHost = intent?.getStringExtra("host")?.trim()?.ifEmpty { null }
         val port = intent?.getIntExtra("port", SchorlProtocol.DEFAULT_PORT) ?: SchorlProtocol.DEFAULT_PORT
         val renderScale = intent?.getFloatExtra("render_scale", 1.25f) ?: 1.25f
-        Log.i(TAG, "Starting Schorl Native XR (target host=$host:$port, renderScale=$renderScale)")
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        Log.i(
+            TAG,
+            "Starting Schorl Native XR (explicitHost=${explicitHost ?: "auto(usb->lan)"}, port=$port, renderScale=$renderScale)"
+        )
+
+        runCatching {
+            val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val lock = wifi?.createMulticastLock("schorl-lan-discovery")
+            lock?.setReferenceCounted(false)
+            lock?.acquire()
+            multicastLock = lock
+        }
 
         decoder = AtlasVideoDecoder(
             onSizeChanged = { w, h -> nativeNotifyVideoSize(w, h) },
@@ -43,8 +61,19 @@ class MainActivity : Activity() {
         )
 
         connection = HostConnection(
-            host = host,
+            explicitHost = explicitHost,
             port = port,
+            savedLanEndpointProvider = {
+                val h = prefs.getString(KEY_LAST_LAN_HOST, null)
+                val p = prefs.getInt(KEY_LAST_LAN_PORT, SchorlProtocol.DEFAULT_PORT)
+                Pair(h, p)
+            },
+            onLanEndpointConnected = { h, p ->
+                prefs.edit()
+                    .putString(KEY_LAST_LAN_HOST, h)
+                    .putInt(KEY_LAST_LAN_PORT, p)
+                    .apply()
+            },
             onVideoFrame = { frame -> decoder.offerFrame(frame) },
             onSceneLayout = { layout -> nativeUpdateSceneLayout(layout.count, layout.floatData, layout.intData) },
             onShaderSource = { shader -> nativePushShader(shader.shaderId, shader.glslSource) },
@@ -70,6 +99,12 @@ class MainActivity : Activity() {
         connection.stop()
         decoder.close()
         nativeStop()
+        runCatching {
+            if (multicastLock?.isHeld == true) {
+                multicastLock?.release()
+            }
+        }
+        multicastLock = null
         runCatching { decoderSurface?.release() }
         runCatching { surfaceTexture?.release() }
         decoderSurface = null
