@@ -27,8 +27,8 @@ use schorl_input::{
 use schorl_panel::cursor::{PixelPoint, PointerHold, resolve_cursor, to_pixels};
 use schorl_panel::math::Vec3;
 
-use smithay::backend::input::ButtonState as SmithayButtonState;
-use smithay::input::pointer::{ButtonEvent, MotionEvent};
+use smithay::backend::input::{Axis, AxisSource, ButtonState as SmithayButtonState};
+use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent};
 use smithay::utils::{Logical, Point};
 
 use crate::state::SchorlCompositor;
@@ -182,6 +182,18 @@ impl SchorlCompositor {
                 state: to_smithay_state(state),
             },
         );
+        pointer.frame(self);
+        Ok(())
+    }
+
+    /// 現在 pointer focus を持つ client へ scroll (wheel / touchpad) を送る。
+    pub fn scroll_pointer(&mut self, horizontal: f64, vertical: f64, time_ms: u32) -> Result<()> {
+        let pointer = self.pointer_handle()?;
+        let frame = AxisFrame::new(time_ms)
+            .source(AxisSource::Continuous)
+            .value(Axis::Horizontal, horizontal)
+            .value(Axis::Vertical, vertical);
+        pointer.axis(self, frame);
         pointer.frame(self);
         Ok(())
     }
