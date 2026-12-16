@@ -21,14 +21,14 @@
 //!               [--atlas 3840x2160] [--mirror-output HDMI-A-1]
 //!               [--mirror-panel OUTPUT[:ROLE][:WxH]]...
 //!               [--cockpit-preset cockpit-right|cockpit-left|dual-side|single]
-//!               [--resolution-mode balanced|main-priority]
+//!               [--resolution-mode balanced|main-priority|packed-3840x1440]
 //!               [--panel-width 2.35] [--panel-distance 1.45] [--max-size WxH|native]
 //!               [--discovery-port 27190 | --no-discovery]
 //!               [--on-disconnect-cmd CMD] [--disconnect-restore-secs 15]
 //!               [--ctl <command...>]
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -40,7 +40,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, ExitCode};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -54,17 +54,18 @@ use schorl::native_cockpit::{
 };
 use schorl::native_discovery::{DEFAULT_DISCOVERY_PORT, LanDiscoveryBeacon};
 use schorl::native_encoder::{
-    DEFAULT_GOP_FRAMES, DEFAULT_QUALITY_QP, DEFAULT_WIFI_MAX_BITRATE_MBPS, EncoderBackend,
-    EncoderOptions, NativeH264Encoder, is_touchdeck_vcn_active,
+    DEFAULT_GOP_FRAMES, DEFAULT_MAX_IN_FLIGHT, DEFAULT_QUALITY_QP, DEFAULT_WIFI_MAX_BITRATE_MBPS,
+    EncodeFrameStamp, EncoderBackend, EncoderOptions, NativeH264Encoder, PipelinedEncoderEvent,
+    PipelinedH264Encoder, is_touchdeck_vcn_active,
 };
 use schorl::native_input::{NativeHostInput, NativeHostInputEvent};
 use schorl::native_lan::{NativeListener, NativeStream};
 use schorl::native_mirror::MirrorOutputCapture;
 use schorl::native_protocol::{
     BTN_GRIP, BTN_PRIMARY, BTN_SECONDARY, BTN_TRIGGER, CURSOR_FLAG_ACTIVE, CURSOR_FLAG_PRESSED,
-    ClientMessage, ControllerStatePacket, DEFAULT_PORT, HeadPosePacket, SceneWindowEntry,
-    WIN_FLAG_FOCUSED, WIN_FLAG_GRABBED, WIN_FLAG_MAPPED, read_client_message, write_host_cursor,
-    write_scene_layout, write_shader_source, write_video_frame,
+    ClientMessage, ClientTelemetryExt, ControllerStatePacket, DEFAULT_PORT, HeadPosePacket,
+    SceneWindowEntry, WIN_FLAG_FOCUSED, WIN_FLAG_GRABBED, WIN_FLAG_MAPPED, read_client_message,
+    write_host_cursor, write_scene_layout, write_shader_source, write_video_frame,
 };
 use schorl::pixels::{ClientBuffer, relay};
 use schorl_compositor::driver::HeadlessSession;
@@ -85,6 +86,14 @@ const DEFAULT_ARC_RADIUS_M: f32 = 1.45;
 const DEFAULT_WINDOW_HEIGHT_M: f32 = 0.78;
 const WINDOW_ARC_GAP_M: f32 = 0.12;
 const DEFAULT_DISCONNECT_RESTORE_SECS: u64 = 15;
+/// Default start-to-start frame pacing ceiling (90 Hz, aligned with Quest 3 display; >= 60 fps floor).
+const DEFAULT_TARGET_FPS: u32 = 90;
+/// Bounded atlas ring buffer capacity (3 buffers = 1 assembling + 1 mailbox + 1 piping).
+const ATLAS_RING_CAPACITY: usize = 3;
+/// Bounded outbound TCP/USB video queue depth per connected client.
+const MAX_TX_VIDEO_QUEUE: usize = 2;
+/// Brief delay before emitting a static tail-flush duplicate to drain ffmpeg's 1-frame buffer.
+const TAIL_FLUSH_DELAY: Duration = Duration::from_millis(3);
 
 fn default_ctl_sock_path() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR")
@@ -108,9 +117,11 @@ struct Config {
     /// `Some(None)` = explicitly uncapped (`0`); `Some(Some(m))` = explicit cap.
     max_bitrate_mbps: Option<Option<u32>>,
     gop: u32,
+    target_fps: u32,
     ffmpeg_bin: String,
     atlas_w: u32,
     atlas_h: u32,
+    atlas_explicit: bool,
     window_size: (i32, i32),
     enable_host_input: bool,
     exec_cmds: Vec<Vec<String>>,
@@ -140,9 +151,11 @@ impl Default for Config {
             qp: DEFAULT_QUALITY_QP,
             max_bitrate_mbps: None,
             gop: DEFAULT_GOP_FRAMES,
+            target_fps: DEFAULT_TARGET_FPS,
             ffmpeg_bin: std::env::var("SCHORL_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_owned()),
             atlas_w: 3840,
             atlas_h: 2160,
+            atlas_explicit: false,
             window_size: (1600, 1000),
             enable_host_input: true,
             exec_cmds: Vec::new(),
@@ -246,6 +259,16 @@ where
                     .map_err(|_| "invalid --gop value")?
                     .clamp(15, 300);
             }
+            "--target-fps" => {
+                let val = args
+                    .next()
+                    .ok_or("--target-fps requires an integer 60..120")?;
+                let fps: u32 = val.parse().map_err(|_| "invalid --target-fps value")?;
+                if !(60..=120).contains(&fps) {
+                    return Err("--target-fps must be between 60 and 120".into());
+                }
+                cfg.target_fps = fps;
+            }
             "--ffmpeg" => {
                 cfg.ffmpeg_bin = args.next().ok_or("--ffmpeg requires a path")?;
             }
@@ -254,6 +277,7 @@ where
                 let (w, h) = parse_wxh_dims(&val, "--atlas")?;
                 cfg.atlas_w = w;
                 cfg.atlas_h = h;
+                cfg.atlas_explicit = true;
             }
             "--window-size" => {
                 let val = args.next().ok_or("--window-size requires WxH")?;
@@ -281,7 +305,7 @@ where
             "--resolution-mode" => {
                 let val = args
                     .next()
-                    .ok_or("--resolution-mode requires balanced|main-priority")?;
+                    .ok_or("--resolution-mode requires balanced|main-priority|packed-3840x1440")?;
                 cfg.resolution_mode = ResolutionMode::parse(&val)?;
             }
             "--panel-width" => {
@@ -372,7 +396,7 @@ where
                      [--encoder auto|vaapi|x264] [--qp 16] [--max-bitrate-mbps 40] [--gop 60] \
                      [--mirror-output HDMI-A-1|auto] [--mirror-panel OUTPUT[:ROLE][:WxH]] \
                      [--cockpit-preset cockpit-right|cockpit-left|dual-side|single] \
-                     [--resolution-mode balanced|main-priority] \
+                     [--resolution-mode balanced|main-priority|packed-3840x1440] \
                      [--panel-width 2.35] [--panel-distance 1.45] [--max-size WxH|native] \
                      [--discovery-port 27190 | --no-discovery] \
                      [--on-disconnect-cmd CMD] [--on-reconnect-cmd CMD] [--disconnect-restore-secs 15] \
@@ -389,6 +413,11 @@ where
                 break;
             }
         }
+    }
+    if !cfg.atlas_explicit {
+        let (w, h) = cfg.resolution_mode.default_atlas_dims();
+        cfg.atlas_w = w;
+        cfg.atlas_h = h;
     }
     if let Some(first) = cfg.mirror_panels.first_mut()
         && first.max_size.is_none()
@@ -425,14 +454,137 @@ struct ZoomSavedState {
     size_m: [f32; 2],
 }
 
+/// Format a UTC timestamp as RFC-3339 (`YYYY-MM-DDTHH:MM:SS.mmmZ`).
+fn format_utc_rfc3339(ts: schorl_core::time::UtcTimestamp) -> String {
+    let millis = ts.millis_since_epoch().max(0) as u64;
+    let total_secs = millis / 1_000;
+    let ms = millis % 1_000;
+    let days = (total_secs / 86_400) as i64;
+    let sec_of_day = total_secs % 86_400;
+    let hour = sec_of_day / 3_600;
+    let minute = (sec_of_day % 3_600) / 60;
+    let second = sec_of_day % 60;
+
+    // Howard Hinnant civil-from-days algorithm (UTC proleptic Gregorian).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{ms:03}Z")
+}
+
+/// Start-to-start frame cadence pacer (never adds post-completion idle wait).
+#[derive(Debug, Clone)]
+struct FrameStartPacer {
+    interval: Duration,
+    next_due: Option<Instant>,
+}
+
+impl FrameStartPacer {
+    fn new(target_fps: u32) -> Self {
+        let fps = target_fps.clamp(60, 120);
+        Self {
+            interval: Duration::from_nanos(1_000_000_000 / u64::from(fps)),
+            next_due: None,
+        }
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        self.next_due.is_none_or(|due| now >= due)
+    }
+
+    fn time_until_due(&self, now: Instant) -> Option<Duration> {
+        self.next_due
+            .and_then(|due| due.checked_duration_since(now))
+    }
+
+    fn mark_started(&mut self, now: Instant) {
+        let next = match self.next_due {
+            Some(due) if due + self.interval > now => due + self.interval,
+            _ => now + self.interval,
+        };
+        self.next_due = Some(next);
+    }
+
+    fn reset(&mut self) {
+        self.next_due = None;
+    }
+}
+
+enum OutboundControl {
+    Shader {
+        shader_id: u32,
+        src: String,
+    },
+    SceneLayout(Vec<SceneWindowEntry>),
+    HostCursor {
+        window_id: u32,
+        u: f32,
+        v: f32,
+        flags: u32,
+    },
+}
+
+struct OutboundVideo {
+    width: u16,
+    height: u16,
+    seq: u32,
+    pts_us: u64,
+    is_keyframe: bool,
+    annex_b: Vec<u8>,
+    capture_ready_at: Instant,
+    is_tail_flush: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ClientTxWindowStats {
+    frames_sent: u64,
+    bytes_sent: u64,
+    sum_send_ms: f64,
+    sum_e2e_host_ms: f64,
+    e2e_samples: u64,
+    queued_video: usize,
+}
+
+fn signal_wakeup(notify: &Arc<(Mutex<u64>, Condvar)>) {
+    let mut seq = notify.0.lock().unwrap_or_else(|e| e.into_inner());
+    *seq = seq.wrapping_add(1);
+    notify.1.notify_one();
+}
+
+struct ClientTxState {
+    control: VecDeque<OutboundControl>,
+    video: VecDeque<OutboundVideo>,
+    closed: bool,
+    failed_error: Option<String>,
+    frames_sent: u64,
+    bytes_sent: u64,
+    sum_send_ms: f64,
+    sum_e2e_host_ms: f64,
+    e2e_samples: u64,
+    tx_notify: Option<Arc<(Mutex<u64>, Condvar)>>,
+}
+
 struct ConnectedClient {
-    writer: NativeStream,
+    socket_for_shutdown: NativeStream,
+    tx_state: Arc<(Mutex<ClientTxState>, Condvar)>,
+    tx_failed: Arc<AtomicBool>,
+    tx_handle: Option<thread::JoinHandle<()>>,
     rx: Receiver<io::Result<Option<ClientMessage>>>,
     reader_closed: Arc<AtomicBool>,
 }
 
 impl ConnectedClient {
-    fn new(writer: NativeStream, mut reader: NativeStream) -> Self {
+    fn new(mut writer: NativeStream, mut reader: NativeStream) -> Self {
+        let socket_for_shutdown = writer
+            .try_clone()
+            .expect("client stream clone for shutdown");
         let (tx, rx) = mpsc::channel();
         let reader_closed = Arc::new(AtomicBool::new(false));
         let closed = Arc::clone(&reader_closed);
@@ -448,15 +600,247 @@ impl ConnectedClient {
                 }
             }
         });
+
+        let tx_state = Arc::new((
+            Mutex::new(ClientTxState {
+                control: VecDeque::with_capacity(8),
+                video: VecDeque::with_capacity(MAX_TX_VIDEO_QUEUE + 1),
+                closed: false,
+                failed_error: None,
+                frames_sent: 0,
+                bytes_sent: 0,
+                sum_send_ms: 0.0,
+                sum_e2e_host_ms: 0.0,
+                e2e_samples: 0,
+                tx_notify: None,
+            }),
+            Condvar::new(),
+        ));
+        let tx_failed = Arc::new(AtomicBool::new(false));
+        let tx_state_bg = Arc::clone(&tx_state);
+        let tx_failed_bg = Arc::clone(&tx_failed);
+        let tx_handle = thread::Builder::new()
+            .name("schorl-net-tx".to_owned())
+            .spawn(move || {
+                enum NextItem {
+                    Control(OutboundControl),
+                    Video(OutboundVideo),
+                }
+                loop {
+                    let next = {
+                        let mut g = tx_state_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+                        while !g.closed && g.control.is_empty() && g.video.is_empty() {
+                            g = tx_state_bg.1.wait(g).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if g.closed {
+                            break;
+                        }
+                        if let Some(ctrl) = g.control.pop_front() {
+                            (Some(NextItem::Control(ctrl)), None)
+                        } else {
+                            let vid = g.video.pop_front();
+                            tx_state_bg.1.notify_all();
+                            (vid.map(NextItem::Video), g.tx_notify.clone())
+                        }
+                    };
+                    let (next, pop_notify) = next;
+                    if let Some(notify) = pop_notify.as_ref() {
+                        signal_wakeup(notify);
+                    }
+                    let Some(item) = next else {
+                        continue;
+                    };
+                    match item {
+                        NextItem::Control(ctrl) => {
+                            let res = match ctrl {
+                                OutboundControl::Shader { shader_id, src } => {
+                                    write_shader_source(&mut writer, shader_id, &src)
+                                }
+                                OutboundControl::SceneLayout(entries) => {
+                                    write_scene_layout(&mut writer, &entries)
+                                }
+                                OutboundControl::HostCursor {
+                                    window_id,
+                                    u,
+                                    v,
+                                    flags,
+                                } => write_host_cursor(&mut writer, window_id, u, v, flags),
+                            };
+                            if let Err(e) = res {
+                                let notify = {
+                                    let mut g =
+                                        tx_state_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+                                    g.failed_error = Some(e.to_string());
+                                    g.closed = true;
+                                    tx_failed_bg.store(true, Ordering::Release);
+                                    tx_state_bg.1.notify_all();
+                                    g.tx_notify.clone()
+                                };
+                                writer.shutdown();
+                                if let Some(n) = notify.as_ref() {
+                                    signal_wakeup(n);
+                                }
+                                break;
+                            }
+                        }
+                        NextItem::Video(vid) => {
+                            let t_send = Instant::now();
+                            let bytes = (32 + vid.annex_b.len()) as u64;
+                            let res = write_video_frame(
+                                &mut writer,
+                                vid.width,
+                                vid.height,
+                                vid.seq,
+                                vid.pts_us,
+                                vid.is_keyframe,
+                                &vid.annex_b,
+                            );
+                            let done_at = Instant::now();
+                            match res {
+                                Ok(()) => {
+                                    let send_ms =
+                                        done_at.duration_since(t_send).as_secs_f64() * 1000.0;
+                                    let mut g =
+                                        tx_state_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+                                    g.frames_sent += 1;
+                                    g.bytes_sent += bytes;
+                                    g.sum_send_ms += send_ms;
+                                    if !vid.is_tail_flush {
+                                        let e2e_ms = done_at
+                                            .saturating_duration_since(vid.capture_ready_at)
+                                            .as_secs_f64()
+                                            * 1000.0;
+                                        g.sum_e2e_host_ms += e2e_ms;
+                                        g.e2e_samples += 1;
+                                    }
+                                }
+                                Err(e) => {
+                                    let notify = {
+                                        let mut g =
+                                            tx_state_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+                                        g.failed_error = Some(e.to_string());
+                                        g.closed = true;
+                                        tx_failed_bg.store(true, Ordering::Release);
+                                        tx_state_bg.1.notify_all();
+                                        g.tx_notify.clone()
+                                    };
+                                    writer.shutdown();
+                                    if let Some(n) = notify.as_ref() {
+                                        signal_wakeup(n);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+            .ok();
+
         Self {
-            writer,
+            socket_for_shutdown,
+            tx_state,
+            tx_failed,
+            tx_handle,
             rx,
             reader_closed,
         }
     }
 
+    fn set_tx_notify(&self, notify: Arc<(Mutex<u64>, Condvar)>) {
+        let mut g = self.tx_state.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.tx_notify = Some(notify);
+    }
+
     fn reader_ended(&self) -> bool {
         self.reader_closed.load(Ordering::Acquire)
+    }
+
+    fn writer_failed(&self) -> bool {
+        self.tx_failed.load(Ordering::Acquire)
+    }
+
+    fn take_writer_error(&self) -> Option<String> {
+        let mut g = self.tx_state.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.failed_error.take()
+    }
+
+    fn send_shader_source(&self, shader_id: u32, glsl: &str) -> io::Result<()> {
+        self.push_control(OutboundControl::Shader {
+            shader_id,
+            src: glsl.to_owned(),
+        })
+    }
+
+    fn send_scene_layout(&self, entries: Vec<SceneWindowEntry>) -> io::Result<()> {
+        self.push_control(OutboundControl::SceneLayout(entries))
+    }
+
+    fn send_host_cursor(&self, window_id: u32, u: f32, v: f32, flags: u32) -> io::Result<()> {
+        self.push_control(OutboundControl::HostCursor {
+            window_id,
+            u,
+            v,
+            flags,
+        })
+    }
+
+    fn push_control(&self, ctrl: OutboundControl) -> io::Result<()> {
+        let mut g = self.tx_state.0.lock().unwrap_or_else(|e| e.into_inner());
+        if g.closed || self.tx_failed.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                g.failed_error
+                    .clone()
+                    .unwrap_or_else(|| "client writer closed".to_owned()),
+            ));
+        }
+        g.control.push_back(ctrl);
+        self.tx_state.1.notify_one();
+        Ok(())
+    }
+
+    fn has_video_capacity(&self) -> bool {
+        let g = self.tx_state.0.lock().unwrap_or_else(|e| e.into_inner());
+        !g.closed && g.video.len() < MAX_TX_VIDEO_QUEUE
+    }
+
+    fn queued_video_len(&self) -> usize {
+        let g = self.tx_state.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.video.len()
+    }
+
+    fn push_video(&self, video: OutboundVideo) -> io::Result<()> {
+        let mut g = self.tx_state.0.lock().unwrap_or_else(|e| e.into_inner());
+        if g.closed || self.tx_failed.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                g.failed_error
+                    .clone()
+                    .unwrap_or_else(|| "client writer closed".to_owned()),
+            ));
+        }
+        g.video.push_back(video);
+        self.tx_state.1.notify_one();
+        Ok(())
+    }
+
+    fn take_tx_window_stats(&self) -> ClientTxWindowStats {
+        let mut g = self.tx_state.0.lock().unwrap_or_else(|e| e.into_inner());
+        let snap = ClientTxWindowStats {
+            frames_sent: g.frames_sent,
+            bytes_sent: g.bytes_sent,
+            sum_send_ms: g.sum_send_ms,
+            sum_e2e_host_ms: g.sum_e2e_host_ms,
+            e2e_samples: g.e2e_samples,
+            queued_video: g.video.len(),
+        };
+        g.frames_sent = 0;
+        g.bytes_sent = 0;
+        g.sum_send_ms = 0.0;
+        g.sum_e2e_host_ms = 0.0;
+        g.e2e_samples = 0;
+        snap
     }
 
     fn confirm_activation(&self, activate: impl FnOnce() -> bool) -> bool {
@@ -466,11 +850,19 @@ impl ConnectedClient {
 
 impl Drop for ConnectedClient {
     fn drop(&mut self) {
-        self.writer.shutdown();
+        {
+            let mut g = self.tx_state.0.lock().unwrap_or_else(|e| e.into_inner());
+            g.closed = true;
+            self.tx_state.1.notify_all();
+        }
+        self.socket_for_shutdown.shutdown();
+        if let Some(h) = self.tx_handle.take() {
+            let _ = h.join();
+        }
     }
 }
 
-fn start_encoder(cfg: &Config, w: u32, h: u32) -> io::Result<NativeH264Encoder> {
+fn resolve_initial_encoder_options(cfg: &Config) -> Vec<(EncoderOptions, &'static str)> {
     let max_mbps = cfg.resolved_max_bitrate_mbps();
     let make_opts = |backend| EncoderOptions {
         backend,
@@ -480,7 +872,7 @@ fn start_encoder(cfg: &Config, w: u32, h: u32) -> io::Result<NativeH264Encoder> 
     };
 
     if let Some(backend) = cfg.encoder {
-        return NativeH264Encoder::start_with_options(&cfg.ffmpeg_bin, w, h, make_opts(backend));
+        return vec![(make_opts(backend), "explicit --encoder")];
     }
 
     // Only avoid VAAPI when TouchDeck is actively streaming video on the shared VCN.
@@ -490,67 +882,95 @@ fn start_encoder(cfg: &Config, w: u32, h: u32) -> io::Result<NativeH264Encoder> 
         eprintln!(
             "[schorl-native] touchdeck-usb-session.service active with video -> selecting libx264 (0% VCN contention)"
         );
-        return NativeH264Encoder::start_with_options(
-            &cfg.ffmpeg_bin,
-            w,
-            h,
-            make_opts(EncoderBackend::Libx264),
-        );
+        return vec![(make_opts(EncoderBackend::Libx264), "touchdeck-vcn-active")];
     }
 
+    let mut candidates = Vec::with_capacity(2);
     if std::path::Path::new("/dev/dri/renderD128").exists() {
-        let vaapi_opts = make_opts(EncoderBackend::Vaapi);
-        match NativeH264Encoder::start_with_options(&cfg.ffmpeg_bin, w, h, vaapi_opts) {
+        candidates.push((
+            make_opts(EncoderBackend::Vaapi),
+            "VCN available (TouchDeck inactive or video-off)",
+        ));
+    }
+    candidates.push((make_opts(EncoderBackend::Libx264), "software fallback"));
+    candidates
+}
+
+fn start_encoder(cfg: &Config, w: u32, h: u32) -> io::Result<NativeH264Encoder> {
+    let candidates = resolve_initial_encoder_options(cfg);
+    let mut last_err = None;
+    for (opts, reason) in candidates {
+        match NativeH264Encoder::start_with_options(&cfg.ffmpeg_bin, w, h, opts) {
             Ok(enc) => {
-                eprintln!(
-                    "[schorl-native] VCN available (TouchDeck inactive or video-off) -> selected h264_vaapi (max_bitrate={max_mbps:?} Mbps)"
-                );
+                if opts.backend == EncoderBackend::Vaapi && cfg.encoder.is_none() {
+                    eprintln!(
+                        "[schorl-native] {reason} -> selected h264_vaapi (max_bitrate={:?} Mbps)",
+                        opts.max_bitrate_mbps
+                    );
+                }
                 return Ok(enc);
             }
             Err(e) => {
-                eprintln!("[schorl-native] h264_vaapi spawn failed ({e}); falling back to libx264");
+                if opts.backend == EncoderBackend::Vaapi && cfg.encoder.is_none() {
+                    eprintln!(
+                        "[schorl-native] h264_vaapi spawn failed ({e}); falling back to libx264"
+                    );
+                }
+                last_err = Some(e);
             }
         }
     }
-    NativeH264Encoder::start_with_options(&cfg.ffmpeg_bin, w, h, make_opts(EncoderBackend::Libx264))
+    Err(last_err.unwrap_or_else(|| io::Error::other("no H.264 encoder available")))
 }
 
-fn fallback_encoder_after_vaapi_error(
-    cfg: &Config,
-    w: u32,
-    h: u32,
-    yuv: &[u8],
-) -> Option<(NativeH264Encoder, schorl::native_encoder::EncodedUnit)> {
-    // If VBR VAAPI failed at encode time, first try CQP VAAPI before dropping to CPU libx264.
-    if cfg.resolved_max_bitrate_mbps().is_some()
-        && std::path::Path::new("/dev/dri/renderD128").exists()
-        && let Ok(mut cqp_vaapi) = NativeH264Encoder::start_with_options(
+fn start_pipelined_encoder(cfg: &Config, w: u32, h: u32) -> io::Result<PipelinedH264Encoder> {
+    let candidates = resolve_initial_encoder_options(cfg);
+    let mut last_err = None;
+    for (opts, reason) in candidates {
+        match PipelinedH264Encoder::start(
             &cfg.ffmpeg_bin,
             w,
             h,
-            EncoderOptions {
-                backend: EncoderBackend::Vaapi,
-                qp: cfg.qp,
-                max_bitrate_mbps: None,
-                gop: cfg.gop,
-            },
-        )
-        && let Ok(unit) = cqp_vaapi.encode_yuv420p(yuv)
-    {
-        eprintln!("[schorl-native] switched h264_vaapi to CQP mode");
-        return Some((cqp_vaapi, unit));
+            opts,
+            DEFAULT_MAX_IN_FLIGHT,
+            MAX_TX_VIDEO_QUEUE,
+        ) {
+            Ok(enc) => {
+                if opts.backend == EncoderBackend::Vaapi && cfg.encoder.is_none() {
+                    eprintln!(
+                        "[schorl-native] {reason} -> selected h264_vaapi (max_bitrate={:?} Mbps, in_flight={})",
+                        opts.max_bitrate_mbps, DEFAULT_MAX_IN_FLIGHT
+                    );
+                }
+                return Ok(enc);
+            }
+            Err(e) => {
+                if opts.backend == EncoderBackend::Vaapi && cfg.encoder.is_none() {
+                    eprintln!(
+                        "[schorl-native] h264_vaapi spawn failed ({e}); falling back to libx264"
+                    );
+                }
+                last_err = Some(e);
+            }
+        }
     }
+    Err(last_err.unwrap_or_else(|| io::Error::other("no H.264 encoder available")))
+}
 
-    eprintln!("[schorl-native] switching encoder fallback to libx264");
-    let opts = EncoderOptions {
-        backend: EncoderBackend::Libx264,
-        qp: cfg.qp,
-        max_bitrate_mbps: cfg.resolved_max_bitrate_mbps(),
-        gop: cfg.gop,
-    };
-    let mut sw = NativeH264Encoder::start_with_options(&cfg.ffmpeg_bin, w, h, opts).ok()?;
-    let unit = sw.encode_yuv420p(yuv).ok()?;
-    Some((sw, unit))
+fn start_pipelined_encoder_with_options(
+    cfg: &Config,
+    w: u32,
+    h: u32,
+    opts: EncoderOptions,
+) -> io::Result<PipelinedH264Encoder> {
+    PipelinedH264Encoder::start(
+        &cfg.ffmpeg_bin,
+        w,
+        h,
+        opts,
+        DEFAULT_MAX_IN_FLIGHT,
+        MAX_TX_VIDEO_QUEUE,
+    )
 }
 
 /// Extract horizontal yaw (radians, 0 along `-Z`, positive toward `+X`) from a unit quaternion.
@@ -822,6 +1242,199 @@ fn send_ctl_command(sock_path: &PathBuf, cmd: &str) -> io::Result<String> {
     Ok(reply)
 }
 
+#[derive(Debug, Clone, Default)]
+struct AtlasBufMeta {
+    layout_epoch: u64,
+    slot_gens: Vec<u64>,
+    slot_populated: Vec<bool>,
+}
+
+struct PanelBlitSource<'a> {
+    available: bool,
+    seen_gen: u64,
+    width: u32,
+    height: u32,
+    yuv420p: &'a [u8],
+}
+
+fn alloc_blank_yuv420p(width: u32, height: u32) -> Vec<u8> {
+    let y_len = (width as usize) * (height as usize);
+    let uv_len = ((width as usize) / 2) * ((height as usize) / 2);
+    let mut buf = vec![128u8; y_len + 2 * uv_len];
+    buf[..y_len].fill(16u8);
+    buf
+}
+
+/// Strictly bounded ring of planar BT.709 `yuv420p` atlas frame buffers
+/// (`<= ATLAS_RING_CAPACITY`), tracking per-buffer panel generation stamps so
+/// static panels (e.g. a 2560x1440 Center display while side/bottom animate)
+/// are skipped with zero redundant memcpy/blit.
+struct AtlasRing {
+    width: u32,
+    height: u32,
+    capacity: usize,
+    free: Vec<(usize, Vec<u8>)>,
+    metas: Vec<AtlasBufMeta>,
+    layout_epoch: u64,
+}
+
+impl AtlasRing {
+    fn new(width: u32, height: u32, capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        let mut free = Vec::with_capacity(cap);
+        for tag in 0..cap {
+            free.push((tag, alloc_blank_yuv420p(width, height)));
+        }
+        Self {
+            width,
+            height,
+            capacity: cap,
+            free,
+            metas: vec![AtlasBufMeta::default(); cap],
+            layout_epoch: 1,
+        }
+    }
+
+    fn expected_len(&self) -> usize {
+        (self.width as usize) * (self.height as usize) * 3 / 2
+    }
+
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn in_use_count(&self) -> usize {
+        self.capacity.saturating_sub(self.free.len())
+    }
+
+    fn bump_layout_epoch(&mut self) {
+        self.layout_epoch = self.layout_epoch.wrapping_add(1).max(1);
+    }
+
+    /// Re-initialize the ring after an encoder restart or dimension change,
+    /// reusing existing matching-length free buffers and never exceeding `capacity`.
+    fn reset_for_dimensions(&mut self, width: u32, height: u32) {
+        self.width = width;
+        self.height = height;
+        self.bump_layout_epoch();
+        let target_len = self.expected_len();
+        let mut reusable: Vec<Vec<u8>> = self
+            .free
+            .drain(..)
+            .map(|(_, b)| b)
+            .filter(|b| b.len() == target_len)
+            .take(self.capacity)
+            .collect();
+        self.free.clear();
+        for tag in 0..self.capacity {
+            let buf = reusable
+                .pop()
+                .unwrap_or_else(|| alloc_blank_yuv420p(width, height));
+            self.free.push((tag, buf));
+        }
+        for meta in &mut self.metas {
+            *meta = AtlasBufMeta::default();
+        }
+    }
+
+    fn reclaim_from(&mut self, encoder: &PipelinedH264Encoder) {
+        let expected = self.expected_len();
+        let mut drained = Vec::new();
+        encoder.drain_recycled_yuv(&mut drained);
+        for item in drained {
+            if item.0 < self.capacity && item.1.len() == expected {
+                self.return_buffer(item);
+            }
+        }
+    }
+
+    fn return_buffer(&mut self, item: (usize, Vec<u8>)) {
+        if item.0 >= self.capacity || item.1.len() != self.expected_len() {
+            return;
+        }
+        if self.free.len() < self.capacity && !self.free.iter().any(|(t, _)| *t == item.0) {
+            self.free.push(item);
+        }
+    }
+
+    fn acquire_free(&mut self) -> Option<(usize, Vec<u8>)> {
+        self.free.pop()
+    }
+
+    /// Acquire a free ring buffer, blit ONLY slots whose generation changed
+    /// since this buffer was last written (or clear/re-blit all slots after a
+    /// `layout_epoch` bump), and return `(tag, buf, uv_changed, blitted_slots)`.
+    fn prepare_multi_panel_buffer(
+        &mut self,
+        mirror_atlas: &mut MirrorAtlas,
+        panels: &[PanelBlitSource<'_>],
+    ) -> Option<(usize, Vec<u8>, bool, usize)> {
+        let (tag, mut buf) = self.free.pop()?;
+        if !mirror_atlas.swap_yuv420p(&mut buf) {
+            self.return_buffer((tag, buf));
+            return None;
+        }
+
+        let meta = &mut self.metas[tag];
+        if meta.layout_epoch != self.layout_epoch || meta.slot_gens.len() != panels.len() {
+            mirror_atlas.clear_all();
+            meta.layout_epoch = self.layout_epoch;
+            meta.slot_gens.clear();
+            meta.slot_gens.resize(panels.len(), 0);
+            meta.slot_populated.clear();
+            meta.slot_populated.resize(panels.len(), false);
+        }
+
+        let mut uv_changed = false;
+        let mut blitted_slots = 0usize;
+        for (slot_idx, src) in panels.iter().enumerate() {
+            if src.available && !src.yuv420p.is_empty() && src.width >= 16 && src.height >= 16 {
+                if !meta.slot_populated[slot_idx] || meta.slot_gens[slot_idx] != src.seen_gen {
+                    if mirror_atlas.blit_yuv420p_slot(slot_idx, src.yuv420p, src.width, src.height)
+                    {
+                        uv_changed = true;
+                    }
+                    meta.slot_gens[slot_idx] = src.seen_gen;
+                    meta.slot_populated[slot_idx] = true;
+                    blitted_slots += 1;
+                }
+            } else if meta.slot_populated[slot_idx] {
+                mirror_atlas.clear_slot(slot_idx);
+                meta.slot_populated[slot_idx] = false;
+                meta.slot_gens[slot_idx] = 0;
+                blitted_slots += 1;
+            }
+        }
+
+        let swapped_back = mirror_atlas.swap_yuv420p(&mut buf);
+        debug_assert!(swapped_back);
+        Some((tag, buf, uv_changed, blitted_slots))
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct HostPerfSnapshot {
+    target_fps: u32,
+    enc_fps: f32,
+    tx_fps: f32,
+    tx_mbps: f32,
+    blit_ms: f32,
+    pipe_ms: f32,
+    enc_ms: f32,
+    send_ms: f32,
+    host_e2e_ms: f32,
+    in_flight: usize,
+    tx_q: usize,
+    coalesced_total: u64,
+    ring_in_use: usize,
+    ring_capacity: usize,
+    disp_fps: f32,
+    dec_fps: f32,
+    gpu_ms: f32,
+    decode_drops: u32,
+    client_ext: Option<ClientTelemetryExt>,
+}
+
 #[derive(Debug, Default)]
 struct MirrorSharedFrame {
     generation: u64,
@@ -829,7 +1442,17 @@ struct MirrorSharedFrame {
     height: u32,
     yuv420p: Vec<u8>,
     last_capture_ms: f32,
+    last_rearm_ms: f32,
     last_convert_ms: f32,
+    last_ready_at: Option<Instant>,
+    last_presentation_time_ns: Option<u64>,
+    last_damage_rects: usize,
+    last_full_frame: bool,
+    last_damaged_pixels: u64,
+    window_frames: u64,
+    window_capture_ms_sum: f64,
+    window_rearm_ms_sum: f64,
+    window_convert_ms_sum: f64,
     output_name: String,
     backend: String,
     capture_count: u64,
@@ -847,10 +1470,13 @@ impl MirrorCaptureWorker {
         max_size: Option<(u32, u32)>,
         shared: Arc<Mutex<MirrorSharedFrame>>,
         active: Arc<AtomicBool>,
+        frame_notify: Arc<(Mutex<u64>, Condvar)>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
-        let handle = thread::spawn(move || {
+        let thread_name = format!("schorl-cap-{}", requested_output);
+        let worker_fn = move || {
+            let mut staging_yuv: Vec<u8> = Vec::new();
             while !stop_bg.load(Ordering::Relaxed) {
                 match MirrorOutputCapture::connect(&requested_output, max_size, true) {
                     Ok(mut cap) => {
@@ -867,26 +1493,40 @@ impl MirrorCaptureWorker {
                         let mut got_initial = false;
                         while !stop_bg.load(Ordering::Relaxed) {
                             if got_initial && !active.load(Ordering::Relaxed) {
-                                thread::sleep(Duration::from_millis(30));
+                                thread::sleep(Duration::from_millis(15));
                                 continue;
                             }
                             match cap.capture_next(Duration::from_millis(32)) {
                                 Ok(Some(info)) => {
                                     got_initial = true;
+                                    // Copy into worker-private staging outside `shared` lock so
+                                    // the main loop never contends on a multi-megabyte memcpy.
+                                    let src = cap.yuv420p();
+                                    if staging_yuv.len() != src.len() {
+                                        staging_yuv.resize(src.len(), 0);
+                                    }
+                                    staging_yuv.copy_from_slice(src);
                                     if let Ok(mut g) = shared.lock() {
                                         g.width = info.width;
                                         g.height = info.height;
-                                        let src = cap.yuv420p();
-                                        if g.yuv420p.len() != src.len() {
-                                            g.yuv420p.resize(src.len(), 0);
-                                        }
-                                        g.yuv420p.copy_from_slice(src);
+                                        std::mem::swap(&mut g.yuv420p, &mut staging_yuv);
                                         g.last_capture_ms = info.capture_ms;
+                                        g.last_rearm_ms = info.rearm_ms;
                                         g.last_convert_ms = info.convert_ms;
+                                        g.last_ready_at = Some(info.ready_at);
+                                        g.last_presentation_time_ns = info.presentation_time_ns;
+                                        g.last_damage_rects = info.damage_rects;
+                                        g.last_full_frame = info.full_frame;
+                                        g.last_damaged_pixels = info.damaged_pixels;
+                                        g.window_frames = g.window_frames.wrapping_add(1);
+                                        g.window_capture_ms_sum += f64::from(info.capture_ms);
+                                        g.window_rearm_ms_sum += f64::from(info.rearm_ms);
+                                        g.window_convert_ms_sum += f64::from(info.convert_ms);
                                         g.generation = g.generation.wrapping_add(1);
                                         g.capture_count = g.capture_count.wrapping_add(1);
                                         g.connected = true;
                                     }
+                                    signal_wakeup(&frame_notify);
                                 }
                                 Ok(None) => {}
                                 Err(e) => {
@@ -896,6 +1536,7 @@ impl MirrorCaptureWorker {
                                     if let Ok(mut g) = shared.lock() {
                                         g.connected = false;
                                     }
+                                    signal_wakeup(&frame_notify);
                                     break;
                                 }
                             }
@@ -917,11 +1558,12 @@ impl MirrorCaptureWorker {
                     }
                 }
             }
-        });
-        Self {
-            stop,
-            handle: Some(handle),
-        }
+        };
+        let handle = thread::Builder::new()
+            .name(thread_name)
+            .spawn(worker_fn)
+            .ok();
+        Self { stop, handle }
     }
 
     fn shutdown(mut self) {
@@ -949,9 +1591,15 @@ struct MirrorPanelRuntime {
     worker: Option<MirrorCaptureWorker>,
     seen_gen: u64,
     frame_available: bool,
+    pixel_w: u32,
+    pixel_h: u32,
+    last_ready_at: Option<Instant>,
     scratch_yuv: Vec<u8>,
     stat_cap_start: u64,
     latest_cap_fps: f32,
+    latest_cap_ms_avg: f32,
+    latest_rearm_ms_avg: f32,
+    latest_conv_ms_avg: f32,
 }
 
 impl MirrorPanelRuntime {
@@ -961,6 +1609,7 @@ impl MirrorPanelRuntime {
         max_size: Option<(u32, u32)>,
         enabled: bool,
         capture_active: &Arc<AtomicBool>,
+        frame_notify: &Arc<(Mutex<u64>, Condvar)>,
     ) -> Self {
         let shared = Arc::new(Mutex::new(MirrorSharedFrame {
             output_name: output.clone(),
@@ -972,6 +1621,7 @@ impl MirrorPanelRuntime {
                 max_size,
                 Arc::clone(&shared),
                 Arc::clone(capture_active),
+                Arc::clone(frame_notify),
             )
         });
         Self {
@@ -982,9 +1632,15 @@ impl MirrorPanelRuntime {
             worker,
             seen_gen: 0,
             frame_available: false,
+            pixel_w: 0,
+            pixel_h: 0,
+            last_ready_at: None,
             scratch_yuv: Vec::new(),
             stat_cap_start: 0,
             latest_cap_fps: 0.0,
+            latest_cap_ms_avg: 0.0,
+            latest_rearm_ms_avg: 0.0,
+            latest_conv_ms_avg: 0.0,
         }
     }
 
@@ -994,6 +1650,7 @@ impl MirrorPanelRuntime {
         max_size: Option<(u32, u32)>,
         enabled: bool,
         capture_active: &Arc<AtomicBool>,
+        frame_notify: &Arc<(Mutex<u64>, Condvar)>,
     ) -> bool {
         if !enabled {
             if let Some(w) = self.worker.take() {
@@ -1013,6 +1670,9 @@ impl MirrorPanelRuntime {
             self.active_max_size = max_size;
             self.seen_gen = 0;
             self.frame_available = false;
+            self.pixel_w = 0;
+            self.pixel_h = 0;
+            self.last_ready_at = None;
             if let Ok(mut g) = self.shared.lock() {
                 g.generation = 0;
                 g.connected = false;
@@ -1023,6 +1683,7 @@ impl MirrorPanelRuntime {
                 self.active_max_size,
                 Arc::clone(&self.shared),
                 Arc::clone(capture_active),
+                Arc::clone(frame_notify),
             ));
             return true;
         }
@@ -1043,6 +1704,7 @@ fn sync_mirror_topology(
     runtimes: &mut Vec<MirrorPanelRuntime>,
     mirror_atlas: &mut MirrorAtlas,
     capture_active: &Arc<AtomicBool>,
+    frame_notify: &Arc<(Mutex<u64>, Condvar)>,
     panel_count_atomic: &Arc<AtomicUsize>,
 ) -> bool {
     let enabled_indices = layout.enabled_indices();
@@ -1084,7 +1746,13 @@ fn sync_mirror_topology(
         };
 
         if let Some(rt) = runtimes.iter_mut().find(|r| r.window_id == panel.window_id) {
-            if rt.reconfigure(&panel.output, desired_max, panel.enabled, capture_active) {
+            if rt.reconfigure(
+                &panel.output,
+                desired_max,
+                panel.enabled,
+                capture_active,
+                frame_notify,
+            ) {
                 restarted_any = true;
             }
         } else {
@@ -1094,6 +1762,7 @@ fn sync_mirror_topology(
                 desired_max,
                 panel.enabled,
                 capture_active,
+                frame_notify,
             ));
             restarted_any = true;
         }
@@ -1207,6 +1876,93 @@ fn notify_ready_to(socket: &std::ffi::OsStr) -> io::Result<()> {
     Ok(())
 }
 
+fn recover_pipelined_encoder_after_error(
+    cfg: &Config,
+    w: u32,
+    h: u32,
+    current_backend: EncoderBackend,
+    current_max_mbps: Option<u32>,
+    vaapi_fallback_stage: &mut u8,
+    frame_notify: &Arc<(Mutex<u64>, Condvar)>,
+) -> Option<PipelinedH264Encoder> {
+    if current_backend == EncoderBackend::Vaapi {
+        if current_max_mbps.is_some() && *vaapi_fallback_stage == 0 {
+            *vaapi_fallback_stage = 1;
+            eprintln!(
+                "[schorl-native] h264_vaapi VBR/bitrate cap failed -> retrying h264_vaapi CQP"
+            );
+            let cqp_opts = EncoderOptions {
+                backend: EncoderBackend::Vaapi,
+                qp: cfg.qp,
+                max_bitrate_mbps: None,
+                gop: cfg.gop,
+            };
+            match start_pipelined_encoder_with_options(cfg, w, h, cqp_opts) {
+                Ok(enc) => {
+                    enc.set_event_notify(Arc::clone(frame_notify));
+                    return Some(enc);
+                }
+                Err(e) => {
+                    eprintln!("[schorl-native] h264_vaapi CQP retry spawn failed: {e}");
+                }
+            }
+        }
+        if cfg.encoder != Some(EncoderBackend::Vaapi) {
+            *vaapi_fallback_stage = 2;
+            eprintln!("[schorl-native] h264_vaapi failed -> falling back to libx264");
+            let sw_opts = EncoderOptions {
+                backend: EncoderBackend::Libx264,
+                qp: cfg.qp,
+                max_bitrate_mbps: cfg.resolved_max_bitrate_mbps(),
+                gop: cfg.gop,
+            };
+            match start_pipelined_encoder_with_options(cfg, w, h, sw_opts) {
+                Ok(enc) => {
+                    enc.set_event_notify(Arc::clone(frame_notify));
+                    return Some(enc);
+                }
+                Err(e) => {
+                    eprintln!("[schorl-native] libx264 fallback spawn failed: {e}");
+                    return None;
+                }
+            }
+        }
+        let cqp_opts = EncoderOptions {
+            backend: EncoderBackend::Vaapi,
+            qp: cfg.qp,
+            max_bitrate_mbps: None,
+            gop: cfg.gop,
+        };
+        return match start_pipelined_encoder_with_options(cfg, w, h, cqp_opts) {
+            Ok(enc) => {
+                enc.set_event_notify(Arc::clone(frame_notify));
+                Some(enc)
+            }
+            Err(e) => {
+                eprintln!("[schorl-native] explicit h264_vaapi restart failed: {e}");
+                None
+            }
+        };
+    }
+
+    let sw_opts = EncoderOptions {
+        backend: EncoderBackend::Libx264,
+        qp: cfg.qp,
+        max_bitrate_mbps: cfg.resolved_max_bitrate_mbps(),
+        gop: cfg.gop,
+    };
+    match start_pipelined_encoder_with_options(cfg, w, h, sw_opts) {
+        Ok(enc) => {
+            enc.set_event_notify(Arc::clone(frame_notify));
+            Some(enc)
+        }
+        Err(e) => {
+            eprintln!("[schorl-native] libx264 restart failed: {e}");
+            None
+        }
+    }
+}
+
 fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
     let listener = NativeListener::bind(&cfg.bind, cfg.lan_interface.as_deref())?;
     let mut layout = CockpitLayout::from_specs(
@@ -1218,6 +1974,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
     );
     let mut mirror_atlas = MirrorAtlas::new(cfg.atlas_w, cfg.atlas_h);
     let capture_active = Arc::new(AtomicBool::new(false));
+    let frame_notify = Arc::new((Mutex::new(0u64), Condvar::new()));
     let panel_count_atomic = Arc::new(AtomicUsize::new(layout.enabled_count()));
     let mut runtimes: Vec<MirrorPanelRuntime> = Vec::new();
     sync_mirror_topology(
@@ -1225,6 +1982,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
         &mut runtimes,
         &mut mirror_atlas,
         &capture_active,
+        &frame_notify,
         &panel_count_atomic,
     );
 
@@ -1250,10 +2008,11 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
 
     let local_addr = listener.local_addr()?;
     eprintln!(
-        "[schorl-native] MIRROR MODE listening on tcp://{local_addr} (panels={}, preset={}, res_mode={})",
+        "[schorl-native] MIRROR MODE listening on tcp://{local_addr} (panels={}, preset={}, res_mode={}, target_fps={})",
         layout.enabled_count(),
         layout.preset.as_str(),
-        layout.resolution_mode.as_str()
+        layout.resolution_mode.as_str(),
+        cfg.target_fps,
     );
 
     let _discovery_beacon = if let (Some(dport), Some(interface), SocketAddr::V4(address)) =
@@ -1286,15 +2045,22 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let mut encoder = start_encoder(&cfg, enc_w, enc_h)?;
+    let mut encoder = start_pipelined_encoder(&cfg, enc_w, enc_h)?;
+    encoder.set_event_notify(Arc::clone(&frame_notify));
+    let mut vaapi_fallback_stage: u8 = 0;
+    let mut atlas_ring = AtlasRing::new(enc_w, enc_h, ATLAS_RING_CAPACITY);
+    let mut pacer = FrameStartPacer::new(cfg.target_fps);
+
     notify_ready()?;
     eprintln!(
-        "[schorl-native] H.264 BT.709 mirror encoder ready: {} ({}x{}, qp={}, max_bitrate={:?} Mbps)",
+        "[schorl-native] H.264 BT.709 pipelined mirror encoder ready: {} ({}x{}, qp={}, max_bitrate={:?} Mbps, in_flight={}, ring={})",
         encoder.backend().as_str(),
         enc_w,
         enc_h,
         encoder.qp(),
-        encoder.max_bitrate_mbps()
+        encoder.max_bitrate_mbps(),
+        encoder.max_in_flight(),
+        atlas_ring.capacity(),
     );
 
     let (mut shader_src, mut shader_mtime) =
@@ -1320,21 +2086,29 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
     let mut frame_seq: u32 = 0;
     let mut single_local_yuv: Vec<u8> = Vec::new();
     let mut frame_dirty = false;
+    let mut dirty_capture_ready_at: Option<Instant> = None;
     let mut layout_dirty = true;
     let mut needs_keyframe = false;
     let mut needs_tail_flush = false;
     let started = Instant::now();
-    let mut last_encode = Instant::now() - Duration::from_secs(1);
+    let mut last_submit_at = Instant::now() - Duration::from_secs(1);
 
-    // Rolling host capture/encode telemetry (1s window)
+    // Rolling host stage telemetry (1s window)
     let mut stat_window_start = Instant::now();
-    let mut stat_enc_frames: u32 = 0;
-    let mut latest_enc_fps: f32 = 0.0;
-    let mut latest_disp_fps: f32 = 0.0;
-    let mut latest_dec_fps: f32 = 0.0;
-    let mut latest_gpu_ms: f32 = 0.0;
+    let mut stat_enc_frames: u64 = 0;
+    let mut stat_blit_ms_sum: f64 = 0.0;
+    let mut stat_pipe_ms_sum: f64 = 0.0;
+    let mut stat_enc_ms_sum: f64 = 0.0;
+    let mut perf = HostPerfSnapshot {
+        target_fps: cfg.target_fps,
+        ring_capacity: atlas_ring.capacity(),
+        ..HostPerfSnapshot::default()
+    };
 
     loop {
+        let loop_notify_epoch = *frame_notify.0.lock().unwrap_or_else(|e| e.into_inner());
+        atlas_ring.reclaim_from(&encoder);
+
         // 1. Control socket commands (backwards-compatible + multi-panel cockpit extensions)
         if let Some(ctl) = ctl_listener.as_ref() {
             while let Ok((mut conn, _)) = ctl.accept() {
@@ -1370,13 +2144,16 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                             if let Some(p0) = layout.panels.first_mut() {
                                 p0.output = name.clone();
                             }
-                            sync_mirror_topology(
+                            if sync_mirror_topology(
                                 &layout,
                                 &mut runtimes,
                                 &mut mirror_atlas,
                                 &capture_active,
+                                &frame_notify,
                                 &panel_count_atomic,
-                            );
+                            ) {
+                                atlas_ring.bump_layout_epoch();
+                            }
                             needs_keyframe = true;
                             frame_dirty = true;
                             layout_dirty = true;
@@ -1406,13 +2183,16 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                             if let Some(p0) = layout.panels.first_mut() {
                                 p0.max_size_override = ms;
                             }
-                            sync_mirror_topology(
+                            if sync_mirror_topology(
                                 &layout,
                                 &mut runtimes,
                                 &mut mirror_atlas,
                                 &capture_active,
+                                &frame_notify,
                                 &panel_count_atomic,
-                            );
+                            ) {
+                                atlas_ring.bump_layout_epoch();
+                            }
                             needs_keyframe = true;
                             frame_dirty = true;
                             layout_dirty = true;
@@ -1421,13 +2201,16 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                         Ok(CtlCommand::Preset(preset)) => {
                             grab = None;
                             layout.apply_preset(preset);
-                            sync_mirror_topology(
+                            if sync_mirror_topology(
                                 &layout,
                                 &mut runtimes,
                                 &mut mirror_atlas,
                                 &capture_active,
+                                &frame_notify,
                                 &panel_count_atomic,
-                            );
+                            ) {
+                                atlas_ring.bump_layout_epoch();
+                            }
                             needs_keyframe = true;
                             frame_dirty = true;
                             layout_dirty = true;
@@ -1482,13 +2265,16 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                         Ok(CtlCommand::PanelMaxSize { target, max_size }) => {
                             if let Some(idx) = layout.find_panel(&target) {
                                 layout.panels[idx].max_size_override = max_size;
-                                sync_mirror_topology(
+                                if sync_mirror_topology(
                                     &layout,
                                     &mut runtimes,
                                     &mut mirror_atlas,
                                     &capture_active,
+                                    &frame_notify,
                                     &panel_count_atomic,
-                                );
+                                ) {
+                                    atlas_ring.bump_layout_epoch();
+                                }
                                 needs_keyframe = true;
                                 frame_dirty = true;
                                 layout_dirty = true;
@@ -1502,13 +2288,23 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                         }
                         Ok(CtlCommand::ResolutionMode(mode)) => {
                             layout.resolution_mode = mode;
-                            sync_mirror_topology(
+                            if !cfg.atlas_explicit {
+                                let (want_w, want_h) = mode.default_atlas_dims();
+                                if mirror_atlas.width() != want_w || mirror_atlas.height() != want_h
+                                {
+                                    mirror_atlas = MirrorAtlas::new(want_w, want_h);
+                                }
+                            }
+                            if sync_mirror_topology(
                                 &layout,
                                 &mut runtimes,
                                 &mut mirror_atlas,
                                 &capture_active,
+                                &frame_notify,
                                 &panel_count_atomic,
-                            );
+                            ) {
+                                atlas_ring.bump_layout_epoch();
+                            }
                             needs_keyframe = true;
                             frame_dirty = true;
                             layout_dirty = true;
@@ -1518,13 +2314,16 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                             Ok(idx) => {
                                 let name = layout.panels[idx].output.clone();
                                 let role = layout.panels[idx].role.as_str();
-                                sync_mirror_topology(
+                                if sync_mirror_topology(
                                     &layout,
                                     &mut runtimes,
                                     &mut mirror_atlas,
                                     &capture_active,
+                                    &frame_notify,
                                     &panel_count_atomic,
-                                );
+                                ) {
+                                    atlas_ring.bump_layout_epoch();
+                                }
                                 needs_keyframe = true;
                                 frame_dirty = true;
                                 layout_dirty = true;
@@ -1540,13 +2339,16 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                                 if grab.is_some_and(|g| g.window_id == removed.window_id) {
                                     grab = None;
                                 }
-                                sync_mirror_topology(
+                                if sync_mirror_topology(
                                     &layout,
                                     &mut runtimes,
                                     &mut mirror_atlas,
                                     &capture_active,
+                                    &frame_notify,
                                     &panel_count_atomic,
-                                );
+                                ) {
+                                    atlas_ring.bump_layout_epoch();
+                                }
                                 needs_keyframe = true;
                                 frame_dirty = true;
                                 layout_dirty = true;
@@ -1558,19 +2360,26 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                             }
                             Err(msg) => format!("err {msg}\n"),
                         },
-                        Ok(CtlCommand::Status) => format_mirror_status(
-                            &layout,
-                            &runtimes,
-                            &mirror_atlas,
-                            &encoder,
-                            enc_w,
-                            enc_h,
-                            client.is_some(),
-                            latest_enc_fps,
-                            latest_disp_fps,
-                            latest_dec_fps,
-                            latest_gpu_ms,
-                        ),
+                        Ok(CtlCommand::Status) => {
+                            let (in_flight, _pending, coalesced) = encoder.queue_stats();
+                            let mut snap = perf;
+                            snap.in_flight = in_flight;
+                            snap.coalesced_total = coalesced;
+                            snap.ring_in_use = atlas_ring.in_use_count();
+                            snap.ring_capacity = atlas_ring.capacity();
+                            snap.tx_q =
+                                client.as_ref().map_or(0, ConnectedClient::queued_video_len);
+                            format_mirror_status(
+                                &layout,
+                                &runtimes,
+                                &mirror_atlas,
+                                &encoder,
+                                enc_w,
+                                enc_h,
+                                client.is_some(),
+                                &snap,
+                            )
+                        }
                         Err(msg) => format!("err {msg}\n"),
                     };
                     let _ = conn.write_all(reply.as_bytes());
@@ -1596,8 +2405,8 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                         "[schorl-native] hot-reloading shader #{shader_id} from {}",
                         path.display()
                     );
-                    if let Some(c) = client.as_mut()
-                        && let Err(e) = write_shader_source(&mut c.writer, shader_id, &shader_src)
+                    if let Some(c) = client.as_ref()
+                        && let Err(e) = c.send_shader_source(shader_id, &shader_src)
                     {
                         eprintln!("[schorl-native] client disconnected on shader push: {e}");
                         client = None;
@@ -1612,10 +2421,10 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
             Ok((stream, peer)) => match stream.try_clone() {
                 Ok(reader_stream) => {
                     eprintln!("[schorl-native] Quest 3 client connected from {peer}");
-                    let mut connected = ConnectedClient::new(stream, reader_stream);
-                    let init_ok =
-                        write_shader_source(&mut connected.writer, shader_id, &shader_src).is_ok()
-                            && write_host_cursor(&mut connected.writer, 0, 0.5, 0.5, 0).is_ok();
+                    let connected = ConnectedClient::new(stream, reader_stream);
+                    connected.set_tx_notify(Arc::clone(&frame_notify));
+                    let init_ok = connected.send_shader_source(shader_id, &shader_src).is_ok()
+                        && connected.send_host_cursor(0, 0.5, 0.5, 0).is_ok();
                     if init_ok {
                         presence.disconnect(Instant::now(), restore_delay);
                         client = Some(connected);
@@ -1624,6 +2433,8 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                         layout_dirty = true;
                         needs_keyframe = true;
                         frame_dirty = true;
+                        needs_tail_flush = false;
+                        pacer.reset();
                         initial_head_centered = false;
                         last_head_pose_at = None;
                         settle_recenter_at = None;
@@ -1640,7 +2451,14 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
         let mut ctrl_events = Vec::new();
         let mut head_event: Option<HeadPosePacket> = None;
         if let Some(c) = client.as_ref() {
-            loop {
+            if c.writer_failed() {
+                let err = c
+                    .take_writer_error()
+                    .unwrap_or_else(|| "socket write failed".to_owned());
+                eprintln!("[schorl-native] Quest 3 client writer error: {err}");
+                disconnect = true;
+            }
+            while !disconnect {
                 match c.rx.try_recv() {
                     Ok(Ok(Some(ClientMessage::Controller(ctrl)))) => ctrl_events.push(ctrl),
                     Ok(Ok(Some(ClientMessage::HeadPose(hp)))) => {
@@ -1662,21 +2480,48 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     Ok(Ok(Some(ClientMessage::Telemetry(tel)))) => {
-                        latest_disp_fps = tel.display_fps;
-                        latest_dec_fps = tel.decode_fps;
-                        latest_gpu_ms = tel.gpu_frame_ms;
+                        perf.disp_fps = tel.display_fps;
+                        perf.dec_fps = tel.decode_fps;
+                        perf.gpu_ms = tel.gpu_frame_ms;
+                        perf.decode_drops = tel.decode_drops;
+                        perf.client_ext = tel.ext;
                         let primary_cap_fps = runtimes.first().map_or(0.0, |rt| rt.latest_cap_fps);
-                        eprintln!(
-                            "[quest3] display={:.1} fps  decode={:.1} fps  host_cap={:.1} fps  host_enc={:.1} fps  frame={:.2} ms  drops={}  shader=#{}  panels={}",
-                            tel.display_fps,
-                            tel.decode_fps,
-                            primary_cap_fps,
-                            latest_enc_fps,
-                            tel.gpu_frame_ms,
-                            tel.decode_drops,
-                            tel.active_shader_id,
-                            layout.enabled_count()
-                        );
+                        if let Some(ext) = tel.ext {
+                            eprintln!(
+                                "[quest3] display={:.1} fps  decode={:.1} fps  host_cap={:.1} fps  host_enc={:.1} fps  tx={:.1} fps/{:.2} Mbps  host_e2e={:.1} ms  recv={:.1} fps/{:.2} Mbps  atlas_blit={:.1} fps  dec={:.2} ms  blit={:.2} ms  frame={:.2} ms  drops={}  shader=#{}  panels={}",
+                                tel.display_fps,
+                                tel.decode_fps,
+                                primary_cap_fps,
+                                perf.enc_fps,
+                                perf.tx_fps,
+                                perf.tx_mbps,
+                                perf.host_e2e_ms,
+                                ext.recv_fps,
+                                ext.recv_mbps,
+                                ext.atlas_blit_fps,
+                                ext.decode_ms,
+                                ext.blit_ms,
+                                tel.gpu_frame_ms,
+                                tel.decode_drops,
+                                tel.active_shader_id,
+                                layout.enabled_count()
+                            );
+                        } else {
+                            eprintln!(
+                                "[quest3] display={:.1} fps  decode={:.1} fps  host_cap={:.1} fps  host_enc={:.1} fps  tx={:.1} fps/{:.2} Mbps  host_e2e={:.1} ms  frame={:.2} ms  drops={}  shader=#{}  panels={}",
+                                tel.display_fps,
+                                tel.decode_fps,
+                                primary_cap_fps,
+                                perf.enc_fps,
+                                perf.tx_fps,
+                                perf.tx_mbps,
+                                perf.host_e2e_ms,
+                                tel.gpu_frame_ms,
+                                tel.decode_drops,
+                                tel.active_shader_id,
+                                layout.enabled_count()
+                            );
+                        }
                     }
                     Ok(Ok(None)) => {
                         eprintln!("[schorl-native] Quest 3 client disconnected cleanly");
@@ -1880,7 +2725,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        // 7. Pull newly captured frames (zero-copy swap for single panel, planar YUV blit for multi)
+        // 7. Pull newly captured frames (zero-copy swap under <1us lock; atlas blit deferred to submission)
         let enabled_indices = layout.enabled_indices();
         let multi_mode = enabled_indices.len() >= 2;
         let mut any_frame_ready = false;
@@ -1890,6 +2735,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                 && let Some(rt) = runtimes.get_mut(pidx)
             {
                 let mut new_dims: Option<(u32, u32)> = None;
+                let mut ready_at: Option<Instant> = None;
                 if let Ok(mut g) = rt.shared.lock() {
                     if g.generation > 0 && g.width >= 16 && g.height >= 16 && !g.yuv420p.is_empty()
                     {
@@ -1899,15 +2745,24 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                         }
                         if g.generation != rt.seen_gen || single_local_yuv.is_empty() {
                             new_dims = Some((g.width, g.height));
-                            // Zero-copy pointer swap (< 1us lock hold instead of 12.4MB memcpy)
+                            ready_at = g.last_ready_at;
                             std::mem::swap(&mut single_local_yuv, &mut g.yuv420p);
                             rt.seen_gen = g.generation;
+                            rt.pixel_w = g.width;
+                            rt.pixel_h = g.height;
+                            rt.last_ready_at = ready_at;
                             frame_dirty = true;
                         }
                     } else if !g.connected && rt.frame_available {
                         rt.frame_available = false;
                         layout_dirty = true;
                     }
+                }
+                if let Some(ra) = ready_at {
+                    dirty_capture_ready_at = Some(match dirty_capture_ready_at {
+                        Some(prev) => prev.min(ra),
+                        None => ra,
+                    });
                 }
                 if let Some((nw, nh)) = new_dims {
                     if layout.panels[pidx].pixel_w != nw || layout.panels[pidx].pixel_h != nh {
@@ -1919,8 +2774,15 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                         enc_w = nw;
                         enc_h = nh;
                         layout_dirty = true;
-                        needs_keyframe = true;
-                        encoder = start_encoder(&cfg, enc_w, enc_h)?;
+                        needs_keyframe = false;
+                        needs_tail_flush = false;
+                        encoder.shutdown();
+                        encoder = start_pipelined_encoder(&cfg, enc_w, enc_h)?;
+                        encoder.set_event_notify(Arc::clone(&frame_notify));
+                        vaapi_fallback_stage = 0;
+                        atlas_ring.reset_for_dimensions(enc_w, enc_h);
+                        pacer.reset();
+                        frame_dirty = true;
                         eprintln!(
                             "[schorl-native] reconfigured mirror encoder -> {}x{} ({})",
                             enc_w,
@@ -1937,9 +2799,16 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
             if enc_w != aw || enc_h != ah {
                 enc_w = aw;
                 enc_h = ah;
-                needs_keyframe = true;
+                needs_keyframe = false;
+                needs_tail_flush = false;
                 layout_dirty = true;
-                encoder = start_encoder(&cfg, enc_w, enc_h)?;
+                encoder.shutdown();
+                encoder = start_pipelined_encoder(&cfg, enc_w, enc_h)?;
+                encoder.set_event_notify(Arc::clone(&frame_notify));
+                vaapi_fallback_stage = 0;
+                atlas_ring.reset_for_dimensions(enc_w, enc_h);
+                pacer.reset();
+                frame_dirty = true;
                 eprintln!(
                     "[schorl-native] reconfigured multi-panel atlas encoder -> {}x{} ({})",
                     enc_w,
@@ -1948,9 +2817,9 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
 
-            for (slot_idx, &pidx) in enabled_indices.iter().enumerate() {
+            for &pidx in &enabled_indices {
                 if let Some(rt) = runtimes.get_mut(pidx) {
-                    let mut swapped_frame: Option<(u32, u32)> = None;
+                    let mut swapped_frame: Option<(u32, u32, Option<Instant>)> = None;
                     let mut disconnected_now = false;
                     if let Ok(mut g) = rt.shared.lock() {
                         if g.generation > 0
@@ -1965,7 +2834,10 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                             if g.generation != rt.seen_gen {
                                 std::mem::swap(&mut rt.scratch_yuv, &mut g.yuv420p);
                                 rt.seen_gen = g.generation;
-                                swapped_frame = Some((g.width, g.height));
+                                rt.pixel_w = g.width;
+                                rt.pixel_h = g.height;
+                                rt.last_ready_at = g.last_ready_at;
+                                swapped_frame = Some((g.width, g.height, g.last_ready_at));
                             }
                         } else if !g.connected && rt.frame_available {
                             rt.frame_available = false;
@@ -1974,17 +2846,19 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     if disconnected_now {
-                        mirror_atlas.clear_slot(slot_idx);
                         frame_dirty = true;
                     }
-                    if let Some((sw, sh)) = swapped_frame {
+                    if let Some((sw, sh, ra)) = swapped_frame {
                         if layout.panels[pidx].pixel_w != sw || layout.panels[pidx].pixel_h != sh {
                             layout.panels[pidx].pixel_w = sw;
                             layout.panels[pidx].pixel_h = sh;
                             layout_dirty = true;
                         }
-                        if mirror_atlas.blit_yuv420p_slot(slot_idx, &rt.scratch_yuv, sw, sh) {
-                            layout_dirty = true;
+                        if let Some(ready_at) = ra {
+                            dirty_capture_ready_at = Some(match dirty_capture_ready_at {
+                                Some(prev) => prev.min(ready_at),
+                                None => ready_at,
+                            });
                         }
                         frame_dirty = true;
                     }
@@ -1995,8 +2869,236 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        // 8. Push multi-panel SCENE_LAYOUT whenever pose/size/grab/UV changes
-        if layout_dirty && let Some(c) = client.as_mut() {
+        let mut did_work = false;
+
+        // 8. Drain completed H.264 Access Units from PipelinedH264Encoder -> decoupled TX thread.
+        // Backpressure naturally via `client.has_video_capacity()` without ever dropping P-frames.
+        let mut encoder_needs_recovery: Option<String> = None;
+        loop {
+            let can_drain = match client.as_ref() {
+                Some(c) => c.has_video_capacity(),
+                None => true,
+            };
+            if !can_drain {
+                break;
+            }
+            match encoder.try_recv() {
+                Ok(PipelinedEncoderEvent::Frame(encoded)) => {
+                    did_work = true;
+                    stat_enc_frames += 1;
+                    stat_blit_ms_sum += f64::from(encoded.stamp.blit_ms);
+                    stat_pipe_ms_sum += f64::from(encoded.stamp.pipe_write_ms);
+                    stat_enc_ms_sum += f64::from(encoded.encode_ms);
+
+                    if let Some(c) = client.as_ref() {
+                        frame_seq = frame_seq.wrapping_add(1);
+                        let pts_us = started.elapsed().as_micros() as u64;
+                        let push_res = c.push_video(OutboundVideo {
+                            width: enc_w as u16,
+                            height: enc_h as u16,
+                            seq: frame_seq,
+                            pts_us,
+                            is_keyframe: encoded.unit.is_keyframe,
+                            annex_b: encoded.unit.annex_b,
+                            capture_ready_at: encoded.stamp.capture_ready_at,
+                            is_tail_flush: encoded.stamp.is_tail_flush,
+                        });
+                        if let Err(e) = push_res {
+                            eprintln!("[schorl-native] video queue failed: {e}");
+                            client = None;
+                            presence.disconnect(Instant::now(), restore_delay);
+                        }
+                    }
+                }
+                Ok(PipelinedEncoderEvent::Error(e)) => {
+                    encoder_needs_recovery = Some(e.to_string());
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    encoder_needs_recovery = Some("pipelined encoder channel closed".to_owned());
+                    break;
+                }
+            }
+        }
+        if let Some(err_msg) = encoder_needs_recovery {
+            let prev_backend = encoder.backend();
+            let prev_max_mbps = encoder.max_bitrate_mbps();
+            eprintln!(
+                "[schorl-native] {} encode error ({err_msg})",
+                prev_backend.as_str()
+            );
+            encoder.shutdown();
+            if let Some(new_enc) = recover_pipelined_encoder_after_error(
+                &cfg,
+                enc_w,
+                enc_h,
+                prev_backend,
+                prev_max_mbps,
+                &mut vaapi_fallback_stage,
+                &frame_notify,
+            ) {
+                encoder = new_enc;
+                atlas_ring.reset_for_dimensions(enc_w, enc_h);
+                pacer.reset();
+                frame_dirty = true;
+                needs_keyframe = false;
+                needs_tail_flush = false;
+                did_work = true;
+                eprintln!(
+                    "[schorl-native] recovered mirror encoder -> {} ({}x{}, qp={}, max_bitrate={:?} Mbps)",
+                    encoder.backend().as_str(),
+                    enc_w,
+                    enc_h,
+                    encoder.qp(),
+                    encoder.max_bitrate_mbps(),
+                );
+            }
+        }
+
+        // 9. Assemble dirty slots into a bounded AtlasRing buffer & submit asynchronously to ffmpeg
+        // (start-to-start pacing via FrameStartPacer, zero post-encode dead wait, 0% CPU when static).
+        atlas_ring.reclaim_from(&encoder);
+        if any_frame_ready && client.is_some() {
+            let now = Instant::now();
+            let (in_flight, has_pending, _) = encoder.queue_stats();
+            let due = pacer.is_due(now);
+            let flush_tail = needs_tail_flush
+                && !frame_dirty
+                && !needs_keyframe
+                && in_flight == 0
+                && !has_pending
+                && last_submit_at.elapsed() >= TAIL_FLUSH_DELAY;
+            if needs_keyframe || (frame_dirty && due) || flush_tail {
+                let was_keyframe = needs_keyframe;
+                let was_dirty = frame_dirty || was_keyframe;
+                if was_keyframe {
+                    let keep_opts = EncoderOptions {
+                        backend: encoder.backend(),
+                        qp: encoder.qp(),
+                        max_bitrate_mbps: encoder.max_bitrate_mbps(),
+                        gop: cfg.gop,
+                    };
+                    encoder.shutdown();
+                    match start_pipelined_encoder_with_options(&cfg, enc_w, enc_h, keep_opts) {
+                        Ok(new_enc) => {
+                            new_enc.set_event_notify(Arc::clone(&frame_notify));
+                            encoder = new_enc;
+                            atlas_ring.reset_for_dimensions(enc_w, enc_h);
+                            pacer.reset();
+                        }
+                        Err(e) => {
+                            eprintln!("[schorl-native] encoder keyframe reset failed: {e}");
+                        }
+                    }
+                    needs_keyframe = false;
+                }
+
+                let t_blit = Instant::now();
+                let prepared: Option<(usize, Vec<u8>)> = if multi_mode {
+                    let sources: Vec<PanelBlitSource<'_>> = enabled_indices
+                        .iter()
+                        .map(|&pidx| {
+                            if let Some(rt) = runtimes.get(pidx) {
+                                PanelBlitSource {
+                                    available: rt.frame_available,
+                                    seen_gen: rt.seen_gen,
+                                    width: rt.pixel_w,
+                                    height: rt.pixel_h,
+                                    yuv420p: &rt.scratch_yuv,
+                                }
+                            } else {
+                                PanelBlitSource {
+                                    available: false,
+                                    seen_gen: 0,
+                                    width: 0,
+                                    height: 0,
+                                    yuv420p: &[],
+                                }
+                            }
+                        })
+                        .collect();
+                    match atlas_ring.prepare_multi_panel_buffer(&mut mirror_atlas, &sources) {
+                        Some((tag, buf, uv_changed, _blitted)) => {
+                            if uv_changed {
+                                layout_dirty = true;
+                            }
+                            Some((tag, buf))
+                        }
+                        None => None,
+                    }
+                } else if let Some((tag, mut buf)) = atlas_ring.acquire_free() {
+                    if single_local_yuv.len() == buf.len() {
+                        buf.copy_from_slice(&single_local_yuv);
+                        Some((tag, buf))
+                    } else {
+                        atlas_ring.return_buffer((tag, buf));
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some((tag, buf)) = prepared {
+                    let blit_ms = t_blit.elapsed().as_secs_f32() * 1000.0;
+                    let submit_now = Instant::now();
+                    let capture_ready_at = dirty_capture_ready_at.unwrap_or(submit_now);
+                    let stamp = EncodeFrameStamp {
+                        capture_ready_at,
+                        submitted_at: submit_now,
+                        blit_ms,
+                        pipe_start_at: submit_now,
+                        pipe_write_ms: 0.0,
+                        is_tail_flush: flush_tail,
+                    };
+                    match encoder.submit_latest(tag, buf, stamp) {
+                        Ok(superseded) => {
+                            if let Some(old_buf) = superseded {
+                                atlas_ring.return_buffer(old_buf);
+                            }
+                            did_work = true;
+                            frame_dirty = false;
+                            dirty_capture_ready_at = None;
+                            mirror_atlas.clear_dirty();
+                            needs_tail_flush = was_dirty && !was_keyframe;
+                            last_submit_at = submit_now;
+                            if !flush_tail {
+                                pacer.mark_started(submit_now);
+                            }
+                        }
+                        Err(e) => {
+                            let prev_backend = encoder.backend();
+                            let prev_max_mbps = encoder.max_bitrate_mbps();
+                            eprintln!(
+                                "[schorl-native] {} submit error ({e})",
+                                prev_backend.as_str()
+                            );
+                            encoder.shutdown();
+                            if let Some(new_enc) = recover_pipelined_encoder_after_error(
+                                &cfg,
+                                enc_w,
+                                enc_h,
+                                prev_backend,
+                                prev_max_mbps,
+                                &mut vaapi_fallback_stage,
+                                &frame_notify,
+                            ) {
+                                encoder = new_enc;
+                                atlas_ring.reset_for_dimensions(enc_w, enc_h);
+                                pacer.reset();
+                                frame_dirty = true;
+                                needs_keyframe = false;
+                                needs_tail_flush = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 10. Push multi-panel SCENE_LAYOUT whenever pose/size/grab/UV changes
+        // (runs after blit so first-frame UV rects are exact, and jumps ahead of video in TX control queue).
+        if layout_dirty && let Some(c) = client.as_ref() {
             let active_anchor = last_centered_anchor.unwrap_or(head_anchor);
             let poses = layout.compute_world_poses(active_anchor);
             let mut entries = Vec::with_capacity(poses.len());
@@ -2030,7 +3132,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                     pixel_h: layout.panels[pidx].pixel_h,
                 });
             }
-            if let Err(e) = write_scene_layout(&mut c.writer, &entries) {
+            if let Err(e) = c.send_scene_layout(entries) {
                 eprintln!("[schorl-native] layout write failed: {e}");
                 client = None;
                 presence.disconnect(Instant::now(), restore_delay);
@@ -2039,89 +3141,161 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        // 9. Encode & push VIDEO_FRAME (damage-driven: 0% CPU when static, 60-90Hz when active)
-        let mut did_work = false;
-        let encode_min_interval = if encoder.backend() == EncoderBackend::Vaapi {
-            Duration::from_millis(9)
-        } else {
-            Duration::from_millis(14)
-        };
-        if any_frame_ready && let Some(c) = client.as_mut() {
-            let interval_ok = last_encode.elapsed() >= encode_min_interval;
-            let flush_tail = needs_tail_flush && !frame_dirty && interval_ok;
-            if needs_keyframe || (frame_dirty && interval_ok) || flush_tail {
-                let was_dirty = frame_dirty || needs_keyframe;
-                if needs_keyframe {
-                    if let Err(e) = encoder.reset_for_keyframe() {
-                        eprintln!("[schorl-native] encoder reset failed: {e}");
-                    }
-                    needs_keyframe = false;
-                }
-                let yuv_slice: &[u8] = if multi_mode {
-                    mirror_atlas.yuv420p()
-                } else {
-                    &single_local_yuv
-                };
-                let encoded = match encoder.encode_yuv420p(yuv_slice) {
-                    Ok(u) => Some(u),
-                    Err(e) if encoder.backend() == EncoderBackend::Vaapi => {
-                        eprintln!("[schorl-native] h264_vaapi encode error ({e})");
-                        if let Some((new_enc, u)) =
-                            fallback_encoder_after_vaapi_error(&cfg, enc_w, enc_h, yuv_slice)
-                        {
-                            encoder = new_enc;
-                            Some(u)
-                        } else {
-                            None
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("[schorl-native] mirror encode error: {e}");
-                        None
-                    }
-                };
-                if let Some(unit) = encoded {
-                    did_work = true;
-                    frame_dirty = false;
-                    mirror_atlas.clear_dirty();
-                    needs_tail_flush = was_dirty;
-                    last_encode = Instant::now();
-                    stat_enc_frames += 1;
-                    frame_seq = frame_seq.wrapping_add(1);
-                    let pts_us = started.elapsed().as_micros() as u64;
-                    if let Err(e) = write_video_frame(
-                        &mut c.writer,
-                        enc_w as u16,
-                        enc_h as u16,
-                        frame_seq,
-                        pts_us,
-                        unit.is_keyframe,
-                        &unit.annex_b,
-                    ) {
-                        eprintln!("[schorl-native] video write failed: {e}");
-                        client = None;
-                        presence.disconnect(Instant::now(), restore_delay);
-                    }
-                }
-            }
-        }
-
         capture_active.store(client.is_some(), Ordering::Relaxed);
 
         let stat_dt = stat_window_start.elapsed().as_secs_f32();
         if stat_dt >= 1.0 {
+            let mut panel_cap_sum = 0.0f64;
+            let mut panel_rearm_sum = 0.0f64;
+            let mut panel_conv_sum = 0.0f64;
+            let mut panel_frames_total = 0u64;
             for rt in &mut runtimes {
-                let cap_now = rt.shared.lock().map(|g| g.capture_count).unwrap_or(0);
-                rt.latest_cap_fps = (cap_now.saturating_sub(rt.stat_cap_start) as f32) / stat_dt;
-                rt.stat_cap_start = cap_now;
+                if let Ok(mut g) = rt.shared.lock() {
+                    let cap_now = g.capture_count;
+                    rt.latest_cap_fps =
+                        (cap_now.saturating_sub(rt.stat_cap_start) as f32) / stat_dt;
+                    rt.stat_cap_start = cap_now;
+                    if g.window_frames > 0 {
+                        let wf = g.window_frames as f64;
+                        rt.latest_cap_ms_avg = (g.window_capture_ms_sum / wf) as f32;
+                        rt.latest_rearm_ms_avg = (g.window_rearm_ms_sum / wf) as f32;
+                        rt.latest_conv_ms_avg = (g.window_convert_ms_sum / wf) as f32;
+                        panel_cap_sum += g.window_capture_ms_sum;
+                        panel_rearm_sum += g.window_rearm_ms_sum;
+                        panel_conv_sum += g.window_convert_ms_sum;
+                        panel_frames_total += g.window_frames;
+                        g.window_frames = 0;
+                        g.window_capture_ms_sum = 0.0;
+                        g.window_rearm_ms_sum = 0.0;
+                        g.window_convert_ms_sum = 0.0;
+                    }
+                }
             }
-            latest_enc_fps = (stat_enc_frames as f32) / stat_dt;
+            let tx_stats = client.as_ref().map_or_else(
+                ClientTxWindowStats::default,
+                ConnectedClient::take_tx_window_stats,
+            );
+            let (in_flight, _pending, coalesced) = encoder.queue_stats();
+
+            perf.enc_fps = (stat_enc_frames as f32) / stat_dt;
+            perf.tx_fps = (tx_stats.frames_sent as f32) / stat_dt;
+            perf.tx_mbps =
+                ((tx_stats.bytes_sent as f64) * 8.0 / (stat_dt as f64) / 1_000_000.0) as f32;
+            perf.blit_ms = if stat_enc_frames > 0 {
+                (stat_blit_ms_sum / (stat_enc_frames as f64)) as f32
+            } else {
+                0.0
+            };
+            perf.pipe_ms = if stat_enc_frames > 0 {
+                (stat_pipe_ms_sum / (stat_enc_frames as f64)) as f32
+            } else {
+                0.0
+            };
+            perf.enc_ms = if stat_enc_frames > 0 {
+                (stat_enc_ms_sum / (stat_enc_frames as f64)) as f32
+            } else {
+                0.0
+            };
+            perf.send_ms = if tx_stats.frames_sent > 0 {
+                (tx_stats.sum_send_ms / (tx_stats.frames_sent as f64)) as f32
+            } else {
+                0.0
+            };
+            perf.host_e2e_ms = if tx_stats.e2e_samples > 0 {
+                (tx_stats.sum_e2e_host_ms / (tx_stats.e2e_samples as f64)) as f32
+            } else {
+                0.0
+            };
+            perf.in_flight = in_flight;
+            perf.tx_q = tx_stats.queued_video;
+            perf.coalesced_total = coalesced;
+            perf.ring_in_use = atlas_ring.in_use_count();
+            perf.ring_capacity = atlas_ring.capacity();
+
+            if client.is_some()
+                && (stat_enc_frames > 0 || tx_stats.frames_sent > 0 || panel_frames_total > 0)
+            {
+                let utc = format_utc_rfc3339(SystemClock.now_utc());
+                let outputs: Vec<&str> = enabled_indices
+                    .iter()
+                    .map(|&i| layout.panels[i].output.as_str())
+                    .collect();
+                let per_panel_cap: Vec<String> = enabled_indices
+                    .iter()
+                    .filter_map(|&i| {
+                        runtimes.get(i).map(|rt| {
+                            format!("{}:{:.1}", layout.panels[i].output, rt.latest_cap_fps)
+                        })
+                    })
+                    .collect();
+                let avg_cap_ms = if panel_frames_total > 0 {
+                    panel_cap_sum / (panel_frames_total as f64)
+                } else {
+                    0.0
+                };
+                let avg_rearm_ms = if panel_frames_total > 0 {
+                    panel_rearm_sum / (panel_frames_total as f64)
+                } else {
+                    0.0
+                };
+                let avg_conv_ms = if panel_frames_total > 0 {
+                    panel_conv_sum / (panel_frames_total as f64)
+                } else {
+                    0.0
+                };
+                eprintln!(
+                    "[schorl-perf] utc={utc} encoder={} res={enc_w}x{enc_h} target_fps={} outputs={} cap_fps=[{}] enc_fps={:.1} tx_fps={:.1} tx_mbps={:.2} cap_ms={:.2} rearm_ms={:.2} conv_ms={:.2} blit_ms={:.2} pipe_ms={:.2} enc_ms={:.2} send_ms={:.2} host_e2e_ms={:.2} in_flight={} tx_q={} coalesced={} ring={}/{} disp_fps={:.1} dec_fps={:.1} gpu_ms={:.2} drops={}",
+                    encoder.backend().as_str(),
+                    cfg.target_fps,
+                    outputs.join(","),
+                    per_panel_cap.join(","),
+                    perf.enc_fps,
+                    perf.tx_fps,
+                    perf.tx_mbps,
+                    avg_cap_ms,
+                    avg_rearm_ms,
+                    avg_conv_ms,
+                    perf.blit_ms,
+                    perf.pipe_ms,
+                    perf.enc_ms,
+                    perf.send_ms,
+                    perf.host_e2e_ms,
+                    perf.in_flight,
+                    perf.tx_q,
+                    perf.coalesced_total,
+                    perf.ring_in_use,
+                    perf.ring_capacity,
+                    perf.disp_fps,
+                    perf.dec_fps,
+                    perf.gpu_ms,
+                    perf.decode_drops,
+                );
+            }
+
             stat_enc_frames = 0;
+            stat_blit_ms_sum = 0.0;
+            stat_pipe_ms_sum = 0.0;
+            stat_enc_ms_sum = 0.0;
             stat_window_start = Instant::now();
         }
 
         if !did_work {
-            thread::sleep(Duration::from_millis(1));
+            let now = Instant::now();
+            let mut wait_dur = Duration::from_millis(1);
+            if client.is_some() && frame_dirty {
+                if let Some(until) = pacer.time_until_due(now) {
+                    wait_dur = until.clamp(Duration::from_micros(100), Duration::from_millis(1));
+                } else {
+                    wait_dur = Duration::from_micros(150);
+                }
+            } else if client.is_some() && needs_tail_flush {
+                let rem = TAIL_FLUSH_DELAY.saturating_sub(last_submit_at.elapsed());
+                wait_dur = rem.clamp(Duration::from_micros(150), Duration::from_millis(1));
+            }
+            let guard = frame_notify.0.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard == loop_notify_epoch {
+                let _ = frame_notify.1.wait_timeout(guard, wait_dur);
+            }
         }
     }
 }
@@ -2131,14 +3305,11 @@ fn format_mirror_status(
     layout: &CockpitLayout,
     runtimes: &[MirrorPanelRuntime],
     atlas: &MirrorAtlas,
-    encoder: &NativeH264Encoder,
+    encoder: &PipelinedH264Encoder,
     enc_w: u32,
     enc_h: u32,
     client_connected: bool,
-    enc_fps: f32,
-    disp_fps: f32,
-    dec_fps: f32,
-    gpu_ms: f32,
+    perf: &HostPerfSnapshot,
 ) -> String {
     let enabled_indices = layout.enabled_indices();
     let multi_mode = enabled_indices.len() >= 2;
@@ -2165,12 +3336,15 @@ fn format_mirror_status(
             (o, b, g, cm, cvm, rt.latest_cap_fps)
         })
         .unwrap_or_default();
+    let utc = format_utc_rfc3339(SystemClock.now_utc());
 
     let mut out = format!(
         "mode={} preset={} res_mode={} panels={} output={out0} backend={back0} encoder={} res={enc_w}x{enc_h} qp={} \
          max_bitrate={:?} panel={:.2}x{:.2}m@{:.2}m client={client_connected} \
-         cap_fps={cap_fps0:.1} enc_fps={enc_fps:.1} disp_fps={disp_fps:.1} dec_fps={dec_fps:.1} \
-         gpu_ms={gpu_ms:.2} gen={gen0} cap_ms={cap_ms0:.1} conv_ms={conv_ms0:.1}\n",
+         cap_fps={cap_fps0:.1} enc_fps={:.1} disp_fps={:.1} dec_fps={:.1} \
+         gpu_ms={:.2} gen={gen0} cap_ms={cap_ms0:.1} conv_ms={conv_ms0:.1} \
+         target_fps={} tx_fps={:.1} tx_mbps={:.2} blit_ms={:.2} pipe_ms={:.2} enc_ms={:.2} \
+         send_ms={:.2} host_e2e_ms={:.2} in_flight={} tx_q={} coalesced={} ring_bufs={}/{} utc={utc}\n",
         if multi_mode { "multi" } else { "single" },
         layout.preset.as_str(),
         layout.resolution_mode.as_str(),
@@ -2181,6 +3355,23 @@ fn format_mirror_status(
         p0_sz[0],
         p0_sz[1],
         layout.distance_m,
+        perf.enc_fps,
+        perf.disp_fps,
+        perf.dec_fps,
+        perf.gpu_ms,
+        perf.target_fps,
+        perf.tx_fps,
+        perf.tx_mbps,
+        perf.blit_ms,
+        perf.pipe_ms,
+        perf.enc_ms,
+        perf.send_ms,
+        perf.host_e2e_ms,
+        perf.in_flight,
+        perf.tx_q,
+        perf.coalesced_total,
+        perf.ring_in_use,
+        perf.ring_capacity,
     );
 
     if layout.panels.len() > 1 {
@@ -2204,10 +3395,21 @@ fn format_mirror_status(
             } else {
                 format!("0,0@{enc_w}x{enc_h}")
             };
-            let (conn, back, cap_ms, conv_ms, cap_fps) = runtimes
+            let (
+                conn,
+                back,
+                cap_ms,
+                rearm_ms,
+                conv_ms,
+                dmg_rects,
+                full_frame,
+                dmg_px,
+                pres_ns,
+                cap_fps,
+            ) = runtimes
                 .get(idx)
                 .map(|rt| {
-                    let (c, b, cm, cvm) = rt
+                    let (c, b, cm, rm, cvm, dr, ff, dp, pn) = rt
                         .shared
                         .lock()
                         .map(|s| {
@@ -2215,18 +3417,24 @@ fn format_mirror_status(
                                 s.connected,
                                 s.backend.clone(),
                                 s.last_capture_ms,
+                                s.last_rearm_ms,
                                 s.last_convert_ms,
+                                s.last_damage_rects,
+                                s.last_full_frame,
+                                s.last_damaged_pixels,
+                                s.last_presentation_time_ns.unwrap_or(0),
                             )
                         })
                         .unwrap_or_default();
-                    (c, b, cm, cvm, rt.latest_cap_fps)
+                    (c, b, cm, rm, cvm, dr, ff, dp, pn, rt.latest_cap_fps)
                 })
                 .unwrap_or_default();
             let sz = panel.size_m();
             out.push_str(&format!(
                 "panel[{}] id={} output={} role={} enabled={} connected={} backend={back} \
                  res={}x{} atlas={slot_desc} size={:.2}x{:.2}m yaw={:.1} pitch={:.1} \
-                 cap_fps={cap_fps:.1} cap_ms={cap_ms:.1} conv_ms={conv_ms:.1}\n",
+                 cap_fps={cap_fps:.1} cap_ms={cap_ms:.1} conv_ms={conv_ms:.1} \
+                 rearm_ms={rearm_ms:.2} dmg_rects={dmg_rects} full={full_frame} dmg_px={dmg_px} pres_ns={pres_ns}\n",
                 idx + 1,
                 panel.window_id,
                 panel.output,
@@ -2359,7 +3567,7 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
     let mut needs_keyframe = false;
     let mut needs_tail_flush = false;
     let started = Instant::now();
-    let mut last_encode = Instant::now() - Duration::from_secs(1);
+    let mut pacer = FrameStartPacer::new(cfg.target_fps);
     let mut last_title_poll = Instant::now();
 
     loop {
@@ -2686,8 +3894,8 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                         "[schorl-native] hot-reloading shader #{shader_id} from {}",
                         path.display()
                     );
-                    if let Some(c) = client.as_mut()
-                        && let Err(e) = write_shader_source(&mut c.writer, shader_id, &shader_src)
+                    if let Some(c) = client.as_ref()
+                        && let Err(e) = c.send_shader_source(shader_id, &shader_src)
                     {
                         eprintln!("[schorl-native] client disconnected on shader push: {e}");
                         client = None;
@@ -2701,15 +3909,15 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
             Ok((stream, peer)) => match stream.try_clone() {
                 Ok(reader_stream) => {
                     eprintln!("[schorl-native] Quest 3 client connected from {peer}");
-                    let mut connected = ConnectedClient::new(stream, reader_stream);
-                    let init_ok =
-                        write_shader_source(&mut connected.writer, shader_id, &shader_src).is_ok();
+                    let connected = ConnectedClient::new(stream, reader_stream);
+                    let init_ok = connected.send_shader_source(shader_id, &shader_src).is_ok();
                     if init_ok {
                         client = Some(connected);
                         layout_dirty = true;
                         cursor_dirty = true;
                         cursor_urgent = true;
                         needs_keyframe = true;
+                        pacer.reset();
                         initial_head_centered = false;
                         last_head_pose_at = None;
                         settle_recenter_at = None;
@@ -2773,7 +3981,11 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        if disconnect {
+        if disconnect
+            || client
+                .as_ref()
+                .is_some_and(|c| c.reader_ended() || c.writer_failed())
+        {
             client = None;
             grab = None;
         }
@@ -2883,7 +4095,7 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
         }
 
         // 7. Push SCENE_LAYOUT whenever window geometry, focus, or UV slots change
-        if layout_dirty && let Some(c) = client.as_mut() {
+        if layout_dirty && let Some(c) = client.as_ref() {
             let entries = build_layout_entries(
                 &active_ids,
                 &windows,
@@ -2891,7 +4103,7 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                 focused_window.as_ref(),
                 grab.as_ref(),
             );
-            if let Err(e) = write_scene_layout(&mut c.writer, &entries) {
+            if let Err(e) = c.send_scene_layout(entries) {
                 eprintln!("[schorl-native] layout write failed: {e}");
                 client = None;
             } else {
@@ -2902,7 +4114,7 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
         // 7b. Push HOST_CURSOR at up to 120 Hz (zero video-encode delay!)
         if cursor_dirty
             && (cursor_urgent || last_cursor_send.elapsed() >= Duration::from_millis(8))
-            && let Some(c) = client.as_mut()
+            && let Some(c) = client.as_ref()
         {
             let win_num_id = focused_window
                 .as_ref()
@@ -2915,13 +4127,9 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
             if host_cursor_pressed {
                 cflags |= CURSOR_FLAG_PRESSED;
             }
-            if let Err(e) = write_host_cursor(
-                &mut c.writer,
-                win_num_id,
-                host_cursor_uv[0],
-                host_cursor_uv[1],
-                cflags,
-            ) {
+            if let Err(e) =
+                c.send_host_cursor(win_num_id, host_cursor_uv[0], host_cursor_uv[1], cflags)
+            {
                 eprintln!("[schorl-native] cursor write failed: {e}");
                 client = None;
             } else {
@@ -2931,19 +4139,24 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        // 8. Damage-driven 2D BT.709 YUV420p Atlas encode -> send VIDEO_FRAME (max 60 Hz, 0 Hz when static!)
-        if let Some(c) = client.as_mut() {
-            let interval_ok = last_encode.elapsed() >= Duration::from_millis(16);
+        // 8. Damage-driven 2D BT.709 YUV420p Atlas encode -> send VIDEO_FRAME (60-90Hz when active, 0Hz when static)
+        if let Some(c) = client.as_ref() {
+            let now = Instant::now();
+            let interval_ok = pacer.is_due(now);
             let flush_tail = needs_tail_flush && !atlas.is_dirty() && interval_ok;
-            if needs_keyframe || (atlas.is_dirty() && interval_ok) || flush_tail {
+            if c.has_video_capacity()
+                && (needs_keyframe || (atlas.is_dirty() && interval_ok) || flush_tail)
+            {
                 let was_dirty = atlas.is_dirty() || needs_keyframe;
                 if needs_keyframe {
                     if let Err(e) = encoder.reset_for_keyframe() {
                         eprintln!("[schorl-native] encoder reset failed: {e}");
                     }
                     needs_keyframe = false;
+                    pacer.reset();
                 }
 
+                let encode_started = Instant::now();
                 let encode_result = encoder.encode_yuv420p(atlas.yuv420p());
                 let unit = match encode_result {
                     Ok(u) => Some(u),
@@ -2976,18 +4189,19 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(unit) = unit {
                     atlas.clear_dirty();
                     needs_tail_flush = was_dirty;
-                    last_encode = Instant::now();
+                    pacer.mark_started(encode_started);
                     frame_seq = frame_seq.wrapping_add(1);
                     let pts_us = started.elapsed().as_micros() as u64;
-                    if let Err(e) = write_video_frame(
-                        &mut c.writer,
-                        atlas.width() as u16,
-                        atlas.height() as u16,
-                        frame_seq,
+                    if let Err(e) = c.push_video(OutboundVideo {
+                        width: atlas.width() as u16,
+                        height: atlas.height() as u16,
+                        seq: frame_seq,
                         pts_us,
-                        unit.is_keyframe,
-                        &unit.annex_b,
-                    ) {
+                        is_keyframe: unit.is_keyframe,
+                        annex_b: unit.annex_b,
+                        capture_ready_at: encode_started,
+                        is_tail_flush: flush_tail,
+                    }) {
                         eprintln!("[schorl-native] video write failed: {e}");
                         client = None;
                     }
@@ -3410,5 +4624,250 @@ mod tests {
         assert!(parse_args_from(args(&["--encoder", "unknown"])).is_err());
         assert!(parse_args_from(args(&["--resolution-mode", "bad"])).is_err());
         assert!(parse_args_from(args(&["--cockpit-preset", "bad"])).is_err());
+        assert!(parse_args_from(args(&["--target-fps", "30"])).is_err());
+        assert!(parse_args_from(args(&["--target-fps", "240"])).is_err());
+    }
+
+    #[test]
+    fn cli_parses_packed_3840x1440_resolution_mode_and_preserves_balanced_default() {
+        let def = parse_args_from(args(&["--mirror-output", "HDMI-A-1"])).expect("default");
+        assert_eq!(def.resolution_mode, ResolutionMode::Balanced);
+        assert_eq!((def.atlas_w, def.atlas_h), (3840, 2160));
+        assert!(!def.atlas_explicit);
+
+        let packed = parse_args_from(args(&[
+            "--mirror-panel",
+            "HDMI-A-1:center:2560x1440",
+            "--mirror-panel",
+            "SCHORL-SIDE:right:1264x710",
+            "--mirror-panel",
+            "SCHORL-BOTTOM:bottom:1280x704",
+            "--resolution-mode",
+            "packed-3840x1440",
+        ]))
+        .expect("packed");
+        assert_eq!(packed.resolution_mode, ResolutionMode::Packed3840x1440);
+        assert_eq!((packed.atlas_w, packed.atlas_h), (3840, 1440));
+        assert!(!packed.atlas_explicit);
+
+        let alias = parse_args_from(args(&["--resolution-mode", "packed"])).expect("packed alias");
+        assert_eq!(alias.resolution_mode, ResolutionMode::Packed3840x1440);
+        assert_eq!((alias.atlas_w, alias.atlas_h), (3840, 1440));
+
+        let explicit_atlas = parse_args_from(args(&[
+            "--resolution-mode",
+            "packed-3840x1440",
+            "--atlas",
+            "3840x2160",
+        ]))
+        .expect("explicit atlas");
+        assert_eq!(
+            explicit_atlas.resolution_mode,
+            ResolutionMode::Packed3840x1440
+        );
+        assert_eq!(
+            (explicit_atlas.atlas_w, explicit_atlas.atlas_h),
+            (3840, 2160)
+        );
+        assert!(explicit_atlas.atlas_explicit);
+
+        let generic_1440 = parse_args_from(args(&["--atlas", "3840x1440"])).expect("generic 1440");
+        assert_eq!(generic_1440.resolution_mode, ResolutionMode::Balanced);
+        assert_eq!((generic_1440.atlas_w, generic_1440.atlas_h), (3840, 1440));
+        assert!(generic_1440.atlas_explicit);
+    }
+
+    #[test]
+    fn cli_parses_target_fps_and_defaults_to_90() {
+        let def = parse_args_from(args(&["--mirror-output", "HDMI-A-1"])).expect("default");
+        assert_eq!(def.target_fps, DEFAULT_TARGET_FPS);
+        let custom = parse_args_from(args(&["--mirror-output", "HDMI-A-1", "--target-fps", "72"]))
+            .expect("custom 72");
+        assert_eq!(custom.target_fps, 72);
+    }
+
+    #[test]
+    fn frame_start_pacer_avoids_post_encode_dead_wait_and_burst_catchup() {
+        let mut pacer = FrameStartPacer::new(90);
+        let t0 = Instant::now();
+        assert!(pacer.is_due(t0));
+        pacer.mark_started(t0);
+        // 5ms after start -> still not due (11.11ms cadence)
+        assert!(!pacer.is_due(t0 + Duration::from_millis(5)));
+        // 12ms after start (simulating 12ms encode, slight overrun) -> IMMEDIATELY due (0ms extra wait!)
+        assert!(pacer.is_due(t0 + Duration::from_millis(12)));
+        pacer.mark_started(t0 + Duration::from_millis(12));
+        // Drift-free: next due is t0 + 2 * 11.111ms = 22.222ms (> 12ms), so at 20ms still waiting, at 23ms due.
+        assert!(!pacer.is_due(t0 + Duration::from_millis(20)));
+        assert!(pacer.is_due(t0 + Duration::from_millis(23)));
+        // After a long idle gap (500ms), mark_started anchors to `now + interval` (no burst catch-up).
+        let t_idle = t0 + Duration::from_millis(500);
+        assert!(pacer.is_due(t_idle));
+        pacer.mark_started(t_idle);
+        assert!(!pacer.is_due(t_idle + Duration::from_millis(5)));
+        assert!(pacer.is_due(t_idle + Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn format_utc_rfc3339_formats_epoch_and_modern_timestamps() {
+        assert_eq!(
+            format_utc_rfc3339(schorl_core::time::UtcTimestamp::from_millis_since_epoch(0)),
+            "1970-01-01T00:00:00.000Z"
+        );
+        // 2026-12-16T14:30:45.123Z = 1797431445123 ms
+        let ts = schorl_core::time::UtcTimestamp::from_millis_since_epoch(1_797_431_445_123);
+        assert_eq!(format_utc_rfc3339(ts), "2026-12-16T14:30:45.123Z");
+    }
+
+    #[test]
+    fn atlas_ring_stays_bounded_skips_static_panels_and_resets_on_epoch() {
+        let mut atlas = MirrorAtlas::new(640, 360);
+        atlas.configure(
+            &[PanelRole::Center, PanelRole::Right, PanelRole::Bottom],
+            ResolutionMode::Balanced,
+        );
+        let mut ring = AtlasRing::new(atlas.width(), atlas.height(), ATLAS_RING_CAPACITY);
+        assert_eq!(ring.capacity(), 3);
+        assert_eq!(ring.in_use_count(), 0);
+
+        let make_yuv = |w: u32, h: u32, y_val: u8| -> Vec<u8> {
+            let y_len = (w * h) as usize;
+            let mut b = vec![128u8; y_len * 3 / 2];
+            b[..y_len].fill(y_val);
+            b
+        };
+        let center_yuv = make_yuv(320, 180, 40);
+        let mut right_yuv = make_yuv(160, 90, 90);
+        let mut bottom_yuv = make_yuv(160, 90, 140);
+
+        // Warm all 3 ring buffers with gen=(1, 1, 1): each buffer blits all 3 panels once.
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            let sources = [
+                PanelBlitSource {
+                    available: true,
+                    seen_gen: 1,
+                    width: 320,
+                    height: 180,
+                    yuv420p: &center_yuv,
+                },
+                PanelBlitSource {
+                    available: true,
+                    seen_gen: 1,
+                    width: 160,
+                    height: 90,
+                    yuv420p: &right_yuv,
+                },
+                PanelBlitSource {
+                    available: true,
+                    seen_gen: 1,
+                    width: 160,
+                    height: 90,
+                    yuv420p: &bottom_yuv,
+                },
+            ];
+            let (tag, buf, _uv_changed, blitted) = ring
+                .prepare_multi_panel_buffer(&mut atlas, &sources)
+                .expect("acquire buffer");
+            assert_eq!(blitted, 3);
+            held.push((tag, buf));
+        }
+        assert_eq!(ring.in_use_count(), 3);
+        // Bounded: acquiring a 4th buffer while all 3 are in-flight returns None (no unbounded alloc).
+        assert!(ring.acquire_free().is_none());
+        for item in held.drain(..) {
+            ring.return_buffer(item);
+        }
+        assert_eq!(ring.in_use_count(), 0);
+
+        // Now Center stays static (gen=1) while Right & Bottom advance to gen=2.
+        right_yuv[..(160 * 90)].fill(180);
+        bottom_yuv[..(160 * 90)].fill(200);
+        let sources_anim = [
+            PanelBlitSource {
+                available: true,
+                seen_gen: 1,
+                width: 320,
+                height: 180,
+                yuv420p: &center_yuv,
+            },
+            PanelBlitSource {
+                available: true,
+                seen_gen: 2,
+                width: 160,
+                height: 90,
+                yuv420p: &right_yuv,
+            },
+            PanelBlitSource {
+                available: true,
+                seen_gen: 2,
+                width: 160,
+                height: 90,
+                yuv420p: &bottom_yuv,
+            },
+        ];
+        let (tag, buf, _, blitted) = ring
+            .prepare_multi_panel_buffer(&mut atlas, &sources_anim)
+            .expect("acquire animated");
+        assert_eq!(
+            blitted, 2,
+            "static Center panel must be skipped when only Right+Bottom changed"
+        );
+        ring.return_buffer((tag, buf));
+
+        // Bumping layout_epoch forces full clear + re-blit of all 3 slots.
+        ring.bump_layout_epoch();
+        let (tag, buf, _, blitted) = ring
+            .prepare_multi_panel_buffer(&mut atlas, &sources_anim)
+            .expect("acquire post-epoch");
+        assert_eq!(blitted, 3);
+        ring.return_buffer((tag, buf));
+    }
+
+    #[test]
+    fn connected_client_prioritizes_control_and_sends_video_frames() {
+        let (host, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let host = NativeStream::Lan(host);
+        let reader = host.try_clone().unwrap();
+        let client = ConnectedClient::new(host, reader);
+        assert!(client.has_video_capacity());
+
+        client.send_shader_source(7, "void main() {}").unwrap();
+        client
+            .push_video(OutboundVideo {
+                width: 320,
+                height: 180,
+                seq: 1,
+                pts_us: 1000,
+                is_keyframe: true,
+                annex_b: vec![0, 0, 0, 1, 0x65, 0x88],
+                capture_ready_at: Instant::now(),
+                is_tail_flush: false,
+            })
+            .unwrap();
+
+        // Read both framed SCNL packets from the peer socket and verify wire headers.
+        let mut saw_shader = false;
+        let mut saw_video = false;
+        for _ in 0..2 {
+            let mut hdr = [0u8; 12];
+            peer.read_exact(&mut hdr).unwrap();
+            assert_eq!(&hdr[..4], b"SCNL");
+            let mtype = hdr[4];
+            let plen = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+            let mut payload = vec![0u8; plen];
+            peer.read_exact(&mut payload).unwrap();
+            if mtype == 0x03 {
+                saw_shader = true;
+            } else if mtype == 0x01 {
+                saw_video = true;
+                assert_eq!(&payload[20..], &[0, 0, 0, 1, 0x65, 0x88]);
+            }
+        }
+        assert!(saw_shader && saw_video);
+        let stats = client.take_tx_window_stats();
+        assert_eq!(stats.frames_sent, 1);
+        assert!(stats.bytes_sent >= 38);
     }
 }

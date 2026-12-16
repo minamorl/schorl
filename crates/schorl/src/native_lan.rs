@@ -132,7 +132,9 @@ impl NativeListener {
                 stream.set_nonblocking(false)?;
                 stream.set_nodelay(true)?;
                 stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
-                configure_keepalive(SockRef::from(&stream))?;
+                let sock_ref = SockRef::from(&stream);
+                let _ = sock_ref.set_send_buffer_size(512 * 1024);
+                configure_keepalive(sock_ref)?;
                 return Ok((NativeStream::Usb(stream), peer));
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
@@ -282,7 +284,9 @@ async fn accept_lan(
     ready: mpsc::SyncSender<(NativeStream, SocketAddr)>,
 ) {
     while let Ok((peer, address)) = listener.accept().await {
-        if peer.set_nodelay(true).is_err() || configure_keepalive(SockRef::from(&peer)).is_err() {
+        let sock_ref = SockRef::from(&peer);
+        let _ = sock_ref.set_send_buffer_size(512 * 1024);
+        if peer.set_nodelay(true).is_err() || configure_keepalive(sock_ref).is_err() {
             continue;
         }
         let Ok(Ok(secure)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, tls.accept(peer)).await else {

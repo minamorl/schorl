@@ -191,16 +191,23 @@ pub enum ResolutionMode {
     /// Main-panel priority 3/4 split: in 3840x2160 gives center up to `2864x1600`,
     /// side up to `960x1600`, bottom up to `3840x544`.
     MainPriority,
+    /// Experimental compact `3840x1440` right-column-stacked 3-panel packing:
+    /// places `Center` at `(0, 0)` up to `2544x1440` (`2544x1430` for 16:9),
+    /// `Right`/`Left` at `(2560, 0)` up to `1280x720` (fits `1262x710` / `1280x720`),
+    /// and `Bottom`/`Top` at `(2560, 736)` up to `1280x704` with strict 16px
+    /// H.264 macroblock gutters while preserving 3D cockpit roles and SCNL v1.
+    Packed3840x1440,
 }
 
 impl ResolutionMode {
-    /// Parse resolution profile name (`balanced`, `main-priority`).
+    /// Parse resolution profile name (`balanced`, `main-priority`, `packed-3840x1440`).
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.to_ascii_lowercase().as_str() {
             "balanced" | "balance" | "default" => Ok(Self::Balanced),
             "main-priority" | "main-4k" | "main" | "priority" => Ok(Self::MainPriority),
+            "packed-3840x1440" | "packed" | "compact-3840x1440" => Ok(Self::Packed3840x1440),
             other => Err(format!(
-                "unknown resolution mode '{other}' (use balanced|main-priority)"
+                "unknown resolution mode '{other}' (use balanced|main-priority|packed-3840x1440)"
             )),
         }
     }
@@ -210,6 +217,15 @@ impl ResolutionMode {
         match self {
             Self::Balanced => "balanced",
             Self::MainPriority => "main-priority",
+            Self::Packed3840x1440 => "packed-3840x1440",
+        }
+    }
+
+    /// Default atlas `(width, height)` when `--atlas` is not explicitly specified.
+    pub const fn default_atlas_dims(self) -> (u32, u32) {
+        match self {
+            Self::Balanced | Self::MainPriority => (3840, 2160),
+            Self::Packed3840x1440 => (3840, 1440),
         }
     }
 }
@@ -853,7 +869,7 @@ pub struct MirrorAtlasSlot {
 
 fn split_16(total: u32, mode: ResolutionMode) -> u32 {
     let raw = match mode {
-        ResolutionMode::Balanced => (total * 2) / 3,
+        ResolutionMode::Balanced | ResolutionMode::Packed3840x1440 => (total * 2) / 3,
         ResolutionMode::MainPriority => (total * 3) / 4,
     };
     let min_split = (ATLAS_GUTTER_PX * 2).min(total / 2);
@@ -955,6 +971,74 @@ pub fn compute_panel_budgets(
         };
         n
     ];
+
+    if mode == ResolutionMode::Packed3840x1440 {
+        // Explicit compact packing (e.g. 3840x1440): place the 16px gutter BEFORE
+        // the 2/3 column boundary so Center gets 2544x1440 (~2544x1430 for 16:9)
+        // and the right column gets exact 1280px width stacked vertically with
+        // Side at (2560, 0) up to 1280x720 and Bottom at (2560, 736) up to 1280x704.
+        let packed_side_x = split_16(aw, ResolutionMode::Balanced)
+            .clamp(ATLAS_GUTTER_PX * 2, aw.saturating_sub(16))
+            & !15;
+        let packed_center_w = packed_side_x.saturating_sub(ATLAS_GUTTER_PX).max(16) & !15;
+        let packed_side_w = aw.saturating_sub(packed_side_x).max(16) & !1;
+        let packed_top_h =
+            ((ah / 2) & !15).clamp(16, ah.saturating_sub(ATLAS_GUTTER_PX + 16).max(16)) & !15;
+        let packed_lower_y = packed_top_h + ATLAS_GUTTER_PX;
+        let packed_bot_h = ah.saturating_sub(packed_lower_y).max(16) & !1;
+
+        match n {
+            2 => {
+                let other_idx = if c_idx == 0 { 1 } else { 0 };
+                out[c_idx] = AtlasCellBudget {
+                    dst_x: 0,
+                    dst_y: 0,
+                    max_w: packed_center_w,
+                    max_h: ah,
+                };
+                out[other_idx] = AtlasCellBudget {
+                    dst_x: packed_side_x,
+                    dst_y: 0,
+                    max_w: packed_side_w,
+                    max_h: ah,
+                };
+                return out;
+            }
+            3 => {
+                let others: Vec<usize> = (0..n).filter(|&i| i != c_idx).collect();
+                let vert_idx = others
+                    .iter()
+                    .copied()
+                    .find(|&i| matches!(roles[i], PanelRole::Bottom | PanelRole::Top));
+                let (upper_idx, lower_idx) = if let Some(b_idx) = vert_idx {
+                    let s_idx = others.into_iter().find(|&i| i != b_idx).expect("3 panels");
+                    (s_idx, b_idx)
+                } else {
+                    (others[0], others[1])
+                };
+                out[c_idx] = AtlasCellBudget {
+                    dst_x: 0,
+                    dst_y: 0,
+                    max_w: packed_center_w,
+                    max_h: ah,
+                };
+                out[upper_idx] = AtlasCellBudget {
+                    dst_x: packed_side_x,
+                    dst_y: 0,
+                    max_w: packed_side_w,
+                    max_h: packed_top_h,
+                };
+                out[lower_idx] = AtlasCellBudget {
+                    dst_x: packed_side_x,
+                    dst_y: packed_lower_y,
+                    max_w: packed_side_w,
+                    max_h: packed_bot_h,
+                };
+                return out;
+            }
+            _ => {}
+        }
+    }
 
     match n {
         2 => {
@@ -1191,6 +1275,30 @@ impl MirrorAtlas {
     /// Planar BT.709 `yuv420p` buffer (`width * height * 3 / 2`).
     pub fn yuv420p(&self) -> &[u8] {
         &self.yuv420p
+    }
+
+    /// Expected byte length of one planar `yuv420p` atlas buffer.
+    pub const fn yuv420p_len(&self) -> usize {
+        (self.width as usize) * (self.height as usize) * 3 / 2
+    }
+
+    /// Allocate a fresh BT.709 black planar `yuv420p` buffer matching this atlas's dimensions.
+    pub fn allocate_blank_buffer(&self) -> Vec<u8> {
+        let y_len = (self.width as usize) * (self.height as usize);
+        let uv_len = ((self.width as usize) / 2) * ((self.height as usize) / 2);
+        let mut buf = vec![BT709_NEUTRAL_UV; y_len + 2 * uv_len];
+        buf[..y_len].fill(BT709_BLACK_Y);
+        buf
+    }
+
+    /// Zero-copy swap of the active backing `yuv420p` buffer with a caller-owned
+    /// ring buffer of the exact same byte length. Returns `false` if lengths differ.
+    pub fn swap_yuv420p(&mut self, other: &mut Vec<u8>) -> bool {
+        if other.len() != self.yuv420p.len() {
+            return false;
+        }
+        std::mem::swap(&mut self.yuv420p, other);
+        true
     }
 
     /// Whether any slot changed since the last [`Self::clear_dirty`].
@@ -1614,7 +1722,7 @@ pub enum CtlCommand {
 }
 
 /// Help string listing all supported `--ctl` commands.
-pub const CTL_HELP: &str = "recenter | output <NAME|auto> | size <W> [DIST] | max-size <WxH|native> | status | preset <cockpit-right|cockpit-left|dual-side|single> | panel-size <PANEL> <W> | panel-offset <PANEL> <DX> <DY> <DZ>|reset | panel-angle <PANEL> <YAW_DEG> <PITCH_DEG> | panel-max-size <PANEL> <WxH|auto> | resolution-mode <balanced|main-priority> | add-panel <OUTPUT[:ROLE][:WxH]> | remove-panel <PANEL>";
+pub const CTL_HELP: &str = "recenter | output <NAME|auto> | size <W> [DIST] | max-size <WxH|native> | status | preset <cockpit-right|cockpit-left|dual-side|single> | panel-size <PANEL> <W> | panel-offset <PANEL> <DX> <DY> <DZ>|reset | panel-angle <PANEL> <YAW_DEG> <PITCH_DEG> | panel-max-size <PANEL> <WxH|auto> | resolution-mode <balanced|main-priority|packed-3840x1440> | add-panel <OUTPUT[:ROLE][:WxH]> | remove-panel <PANEL>";
 
 /// Parse a single control socket line into [`CtlCommand`].
 pub fn parse_ctl_command(line: &str) -> Result<CtlCommand, String> {
@@ -1864,18 +1972,164 @@ mod tests {
             ],
             &[PanelRole::Right, PanelRole::Left, PanelRole::Bottom],
         ];
-        for mode in [ResolutionMode::Balanced, ResolutionMode::MainPriority] {
+        for mode in [
+            ResolutionMode::Balanced,
+            ResolutionMode::MainPriority,
+            ResolutionMode::Packed3840x1440,
+        ] {
+            let (aw, ah) = mode.default_atlas_dims();
             for roles in cases {
-                let budgets = compute_panel_budgets(3840, 2160, roles, mode);
+                let budgets = compute_panel_budgets(aw, ah, roles, mode);
                 assert_eq!(budgets.len(), roles.len());
-                assert_budgets_valid_and_disjoint(3840, 2160, &budgets);
+                assert_budgets_valid_and_disjoint(aw, ah, &budgets);
             }
+        }
+        for roles in cases {
+            let budgets = compute_panel_budgets(3840, 2160, roles, ResolutionMode::Packed3840x1440);
+            assert_eq!(budgets.len(), roles.len());
+            assert_budgets_valid_and_disjoint(3840, 2160, &budgets);
         }
         // MainPriority gives Center strictly larger pixel area than Balanced in 3-panel mode.
         let r3 = [PanelRole::Center, PanelRole::Right, PanelRole::Bottom];
         let bal = compute_panel_budgets(3840, 2160, &r3, ResolutionMode::Balanced);
         let pri = compute_panel_budgets(3840, 2160, &r3, ResolutionMode::MainPriority);
         assert!(pri[0].max_w > bal[0].max_w && pri[0].max_h > bal[0].max_h);
+    }
+
+    #[test]
+    fn three_panel_packed_3840x1440_stacks_side_and_bottom_in_right_column_with_16px_gutters() {
+        let roles = [PanelRole::Center, PanelRole::Right, PanelRole::Bottom];
+        let budgets = compute_panel_budgets(3840, 1440, &roles, ResolutionMode::Packed3840x1440);
+        assert_eq!(budgets.len(), 3);
+        assert_budgets_valid_and_disjoint(3840, 1440, &budgets);
+
+        // Center: (0,0) 2544x1440 -> 16:9 2560x1440 / 3840x2160 fits as 2544x1430.
+        assert_eq!(
+            budgets[0],
+            AtlasCellBudget {
+                dst_x: 0,
+                dst_y: 0,
+                max_w: 2544,
+                max_h: 1440,
+            }
+        );
+        assert_eq!(
+            effective_capture_max_size(budgets[0], PanelRole::Center, 3, Some((2560, 1440))),
+            Some((2544, 1440))
+        );
+        assert_eq!(
+            fit_even_dims(2560, 1440, budgets[0].max_w, budgets[0].max_h),
+            (2544, 1430)
+        );
+        assert_eq!(
+            fit_even_dims(3840, 2160, budgets[0].max_w, budgets[0].max_h),
+            (2544, 1430)
+        );
+
+        // Right: (2560,0) 1280x720 -> 16px gutter after center (2544..2560);
+        // holds 1262x710 (from 1264x710 cap on 1920x1080) and 1280x720 natively.
+        assert_eq!(
+            budgets[1],
+            AtlasCellBudget {
+                dst_x: 2560,
+                dst_y: 0,
+                max_w: 1280,
+                max_h: 720,
+            }
+        );
+        assert_eq!(
+            effective_capture_max_size(budgets[1], PanelRole::Right, 3, Some((1264, 710))),
+            Some((1264, 710))
+        );
+        assert_eq!(fit_even_dims(1920, 1080, 1264, 710), (1262, 710));
+        assert_eq!(
+            fit_even_dims(1262, 710, budgets[1].max_w, budgets[1].max_h),
+            (1262, 710)
+        );
+
+        // Bottom: (2560,736) 1280x704 -> 16px gutter below right (720..736).
+        assert_eq!(
+            budgets[2],
+            AtlasCellBudget {
+                dst_x: 2560,
+                dst_y: 736,
+                max_w: 1280,
+                max_h: 704,
+            }
+        );
+        assert_eq!(
+            effective_capture_max_size(budgets[2], PanelRole::Bottom, 3, None),
+            Some((1280, 704))
+        );
+        assert_eq!(
+            effective_capture_max_size(budgets[2], PanelRole::Bottom, 3, Some((1920, 704))),
+            Some((1280, 704))
+        );
+        assert_eq!(
+            fit_even_dims(1280, 704, budgets[2].max_w, budgets[2].max_h),
+            (1280, 704)
+        );
+
+        // MirrorAtlas blit keeps strict 16px black gutters and pairwise-disjoint SCNL UVs.
+        let mut atlas = MirrorAtlas::new(3840, 1440);
+        assert_eq!((atlas.width(), atlas.height()), (3840, 1440));
+        assert!(atlas.configure(&roles, ResolutionMode::Packed3840x1440));
+        let yuv0 = make_solid_yuv420p(2544, 1430, 210, 90, 170);
+        let yuv1 = make_solid_yuv420p(1262, 710, 140, 200, 60);
+        let yuv2 = make_solid_yuv420p(1280, 704, 75, 110, 220);
+        atlas.blit_yuv420p_slot(0, &yuv0, 2544, 1430);
+        atlas.blit_yuv420p_slot(1, &yuv1, 1262, 710);
+        atlas.blit_yuv420p_slot(2, &yuv2, 1280, 704);
+
+        let s0 = atlas.slot(0).expect("s0");
+        let s1 = atlas.slot(1).expect("s1");
+        let s2 = atlas.slot(2).expect("s2");
+        assert_eq!(
+            (s0.dst_x, s0.dst_y, s0.copy_w, s0.copy_h),
+            (0, 0, 2544, 1430)
+        );
+        assert_eq!(
+            (s1.dst_x, s1.dst_y, s1.copy_w, s1.copy_h),
+            (2560, 0, 1262, 710)
+        );
+        assert_eq!(
+            (s2.dst_x, s2.dst_y, s2.copy_w, s2.copy_h),
+            (2560, 736, 1280, 704)
+        );
+
+        // Verify horizontal gutter (2544..2560) and vertical gutter (720..736) midpoints stay black.
+        let y_plane = &atlas.yuv420p()[..(3840 * 1440)];
+        assert_eq!(y_plane[100 * 3840 + 2552], BT709_BLACK_Y);
+        assert_eq!(y_plane[728 * 3840 + 3000], BT709_BLACK_Y);
+        assert!(s0.uv_rect[2] < s1.uv_rect[0]);
+        assert!(s0.uv_rect[2] < s2.uv_rect[0]);
+        assert!(s1.uv_rect[3] < s2.uv_rect[1]);
+
+        // World-space 3D cockpit poses and roles remain identical to Balanced mode.
+        let specs = vec![
+            MirrorPanelSpec::parse("HDMI-A-1:center").expect("center"),
+            MirrorPanelSpec::parse("SCHORL-SIDE:right").expect("right"),
+            MirrorPanelSpec::parse("SCHORL-BOTTOM:bottom").expect("bottom"),
+        ];
+        let bal_layout = CockpitLayout::from_specs(
+            &specs,
+            DEFAULT_MAIN_WIDTH_M,
+            DEFAULT_MAIN_DISTANCE_M,
+            None,
+            ResolutionMode::Balanced,
+        );
+        let packed_layout = CockpitLayout::from_specs(
+            &specs,
+            DEFAULT_MAIN_WIDTH_M,
+            DEFAULT_MAIN_DISTANCE_M,
+            None,
+            ResolutionMode::Packed3840x1440,
+        );
+        let anchor = HeadAnchor::default();
+        assert_eq!(
+            bal_layout.compute_world_poses(anchor),
+            packed_layout.compute_world_poses(anchor)
+        );
     }
 
     #[test]
@@ -2166,6 +2420,14 @@ mod tests {
         assert_eq!(
             parse_ctl_command("resolution-mode main-priority").unwrap(),
             CtlCommand::ResolutionMode(ResolutionMode::MainPriority)
+        );
+        assert_eq!(
+            parse_ctl_command("resolution-mode packed-3840x1440").unwrap(),
+            CtlCommand::ResolutionMode(ResolutionMode::Packed3840x1440)
+        );
+        assert_eq!(
+            parse_ctl_command("resolution-mode packed").unwrap(),
+            CtlCommand::ResolutionMode(ResolutionMode::Packed3840x1440)
         );
         assert!(matches!(
             parse_ctl_command("add-panel SCHORL-EXTRA:left:1280x720").unwrap(),

@@ -6,7 +6,7 @@
 //! framing layout over a single TCP stream (`adb reverse tcp:27189 tcp:27189`
 //! or LAN).
 
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 
 /// 4-byte framing magic `"SCNL"`.
 pub const MAGIC: [u8; 4] = *b"SCNL";
@@ -113,6 +113,22 @@ pub struct ShaderStatusPacket {
     pub log: String,
 }
 
+/// Optional backward-compatible Quest 3 extended pipeline telemetry (`0x84`,
+/// bytes `20..40` when sent by an instrumented Quest client).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClientTelemetryExt {
+    /// Socket receive rate of `VIDEO_FRAME` packets on Quest (fps).
+    pub recv_fps: f32,
+    /// `SurfaceTexture` -> GL atlas blit/mipmap update rate on Quest (fps).
+    pub atlas_blit_fps: f32,
+    /// Mean Quest receive-to-decode completion duration (ms).
+    pub decode_ms: f32,
+    /// Mean Quest GL atlas blit + mipmap duration (ms).
+    pub blit_ms: f32,
+    /// Received video stream throughput on Quest (Mbps).
+    pub recv_mbps: f32,
+}
+
 /// Periodic Quest 3 presentation and decode telemetry (`0x84`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClientTelemetryPacket {
@@ -126,6 +142,8 @@ pub struct ClientTelemetryPacket {
     pub decode_drops: u32,
     /// Currently active shader ID.
     pub active_shader_id: u32,
+    /// Optional extended receive/decode/atlas metrics (`None` for legacy 20-byte clients).
+    pub ext: Option<ClientTelemetryExt>,
 }
 
 /// HMD head pose sent by Quest 3 (`0x85`) for head-relative workspace placement
@@ -153,7 +171,36 @@ pub enum ClientMessage {
     HeadPose(HeadPosePacket),
 }
 
-/// Write a framed `SCNL` packet to `writer`.
+fn write_all_two_slices(writer: &mut impl Write, first: &[u8], second: &[u8]) -> io::Result<()> {
+    let mut off1 = 0usize;
+    let mut off2 = 0usize;
+    while off1 < first.len() || off2 < second.len() {
+        let written = if off1 < first.len() && off2 < second.len() {
+            let bufs = [IoSlice::new(&first[off1..]), IoSlice::new(&second[off2..])];
+            writer.write_vectored(&bufs)?
+        } else if off1 < first.len() {
+            writer.write(&first[off1..])?
+        } else {
+            writer.write(&second[off2..])?
+        };
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write whole vectored SCNL packet",
+            ));
+        }
+        let rem1 = first.len() - off1;
+        if written <= rem1 {
+            off1 += written;
+        } else {
+            off1 = first.len();
+            off2 += written - rem1;
+        }
+    }
+    Ok(())
+}
+
+/// Write a framed `SCNL` packet to `writer` using a single vectored write.
 pub fn write_packet(
     writer: &mut impl Write,
     msg_type: u8,
@@ -168,14 +215,10 @@ pub fn write_packet(
     header[5] = flags;
     header[6..8].copy_from_slice(&0u16.to_be_bytes());
     header[8..12].copy_from_slice(&len.to_be_bytes());
-    writer.write_all(&header)?;
-    if !payload.is_empty() {
-        writer.write_all(payload)?;
-    }
-    Ok(())
+    write_all_two_slices(writer, &header, payload)
 }
 
-/// Encode and write a `0x01 VIDEO_FRAME` packet.
+/// Encode and write a `0x01 VIDEO_FRAME` packet with zero payload allocation/copy.
 pub fn write_video_frame(
     writer: &mut impl Write,
     width: u16,
@@ -185,15 +228,22 @@ pub fn write_video_frame(
     is_keyframe: bool,
     annex_b: &[u8],
 ) -> io::Result<()> {
-    let mut payload = Vec::with_capacity(20 + annex_b.len());
-    payload.extend_from_slice(&width.to_be_bytes());
-    payload.extend_from_slice(&height.to_be_bytes());
-    payload.extend_from_slice(&seq.to_be_bytes());
-    payload.extend_from_slice(&pts_us.to_be_bytes());
-    payload.push(if is_keyframe { VIDEO_FLAG_KEYFRAME } else { 0 });
-    payload.extend_from_slice(&[0u8; 3]);
-    payload.extend_from_slice(annex_b);
-    write_packet(writer, MSG_VIDEO_FRAME, 0, &payload)
+    let payload_len = 20usize
+        .checked_add(annex_b.len())
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "video payload exceeds u32"))?;
+    let mut hdr = [0u8; 32];
+    hdr[0..4].copy_from_slice(&MAGIC);
+    hdr[4] = MSG_VIDEO_FRAME;
+    hdr[5] = 0;
+    hdr[6..8].copy_from_slice(&0u16.to_be_bytes());
+    hdr[8..12].copy_from_slice(&payload_len.to_be_bytes());
+    hdr[12..14].copy_from_slice(&width.to_be_bytes());
+    hdr[14..16].copy_from_slice(&height.to_be_bytes());
+    hdr[16..20].copy_from_slice(&seq.to_be_bytes());
+    hdr[20..28].copy_from_slice(&pts_us.to_be_bytes());
+    hdr[28] = if is_keyframe { VIDEO_FLAG_KEYFRAME } else { 0 };
+    write_all_two_slices(writer, &hdr, annex_b)
 }
 
 /// Encode and write a `0x02 SCENE_LAYOUT` packet.
@@ -334,12 +384,24 @@ pub fn read_client_message(reader: &mut impl Read) -> io::Result<Option<ClientMe
                     "telemetry packet shorter than 20 bytes",
                 ));
             }
+            let ext = if payload.len() >= 40 {
+                Some(ClientTelemetryExt {
+                    recv_fps: f32_at(&payload, 20),
+                    atlas_blit_fps: f32_at(&payload, 24),
+                    decode_ms: f32_at(&payload, 28),
+                    blit_ms: f32_at(&payload, 32),
+                    recv_mbps: f32_at(&payload, 36),
+                })
+            } else {
+                None
+            };
             Ok(Some(ClientMessage::Telemetry(ClientTelemetryPacket {
                 display_fps: f32_at(&payload, 0),
                 decode_fps: f32_at(&payload, 4),
                 gpu_frame_ms: f32_at(&payload, 8),
                 decode_drops: u32_at(&payload, 12),
                 active_shader_id: u32_at(&payload, 16),
+                ext,
             })))
         }
         MSG_HEAD_POSE => {
@@ -464,6 +526,76 @@ mod tests {
             ClientMessage::HeadPose(h) => {
                 assert!((h.pos[1] - 1.35).abs() < 1e-6);
                 assert!((h.quat[3] - half_rt2).abs() < 1e-4);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn video_frame_vectored_wire_layout_and_extended_telemetry_compat() {
+        let annex_b = [0u8, 0, 0, 1, 0x65, 0x88, 0x84];
+        let mut wire = Vec::new();
+        write_video_frame(&mut wire, 3840, 2160, 42, 123_456, true, &annex_b).expect("video");
+        assert_eq!(&wire[0..4], b"SCNL");
+        assert_eq!(wire[4], MSG_VIDEO_FRAME);
+        assert_eq!(
+            u32::from_be_bytes([wire[8], wire[9], wire[10], wire[11]]) as usize,
+            20 + annex_b.len()
+        );
+        assert_eq!(u16::from_be_bytes([wire[12], wire[13]]), 3840);
+        assert_eq!(u16::from_be_bytes([wire[14], wire[15]]), 2160);
+        assert_eq!(
+            u32::from_be_bytes([wire[16], wire[17], wire[18], wire[19]]),
+            42
+        );
+        assert_eq!(
+            u64::from_be_bytes([
+                wire[20], wire[21], wire[22], wire[23], wire[24], wire[25], wire[26], wire[27]
+            ]),
+            123_456
+        );
+        assert_eq!(wire[28], VIDEO_FLAG_KEYFRAME);
+        assert_eq!(&wire[32..], &annex_b);
+
+        // Legacy 20-byte telemetry decodes with `ext: None`
+        let mut legacy_wire = Vec::new();
+        let mut legacy_p = Vec::new();
+        for v in [90.0f32, 60.0, 2.1] {
+            legacy_p.extend_from_slice(&v.to_be_bytes());
+        }
+        legacy_p.extend_from_slice(&0u32.to_be_bytes());
+        legacy_p.extend_from_slice(&1u32.to_be_bytes());
+        write_packet(&mut legacy_wire, MSG_CLIENT_TELEMETRY, 0, &legacy_p).expect("legacy tel");
+        match read_client_message(&mut Cursor::new(legacy_wire))
+            .unwrap()
+            .unwrap()
+        {
+            ClientMessage::Telemetry(t) => {
+                assert!((t.display_fps - 90.0).abs() < 1e-5);
+                assert!((t.decode_fps - 60.0).abs() < 1e-5);
+                assert!(t.ext.is_none());
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Extended 40-byte telemetry decodes both legacy and extended fields cleanly
+        let mut ext_wire = Vec::new();
+        let mut ext_p = legacy_p;
+        for v in [72.5f32, 72.0, 3.8, 1.4, 28.6] {
+            ext_p.extend_from_slice(&v.to_be_bytes());
+        }
+        write_packet(&mut ext_wire, MSG_CLIENT_TELEMETRY, 0, &ext_p).expect("ext tel");
+        match read_client_message(&mut Cursor::new(ext_wire))
+            .unwrap()
+            .unwrap()
+        {
+            ClientMessage::Telemetry(t) => {
+                let ext = t.ext.expect("ext telemetry present");
+                assert!((ext.recv_fps - 72.5).abs() < 1e-5);
+                assert!((ext.atlas_blit_fps - 72.0).abs() < 1e-5);
+                assert!((ext.decode_ms - 3.8).abs() < 1e-5);
+                assert!((ext.blit_ms - 1.4).abs() < 1e-5);
+                assert!((ext.recv_mbps - 28.6).abs() < 1e-5);
             }
             other => panic!("unexpected: {other:?}"),
         }
