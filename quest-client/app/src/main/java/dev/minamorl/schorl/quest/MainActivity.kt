@@ -188,17 +188,19 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Called from C++ OpenXR thread with current controller aim ray and buttons. */
+    /** Called from C++ OpenXR thread with current controller aim ray, buttons, and OpenXR location flags. */
     @Suppress("unused")
     fun onControllerState(
-        hand: Int, buttons: Int,
+        hand: Int, buttons: Int, poseFlags: Int,
         ox: Float, oy: Float, oz: Float,
         dx: Float, dy: Float, dz: Float,
         sx: Float, sy: Float,
         qx: Float, qy: Float, qz: Float, qw: Float
     ) {
         if (::connection.isInitialized) {
-            connection.sendControllerState(hand, buttons, ox, oy, oz, dx, dy, dz, sx, sy, qx, qy, qz, qw)
+            connection.sendControllerState(
+                hand, buttons, ox, oy, oz, dx, dy, dz, sx, sy, qx, qy, qz, qw, poseFlags
+            )
         }
     }
 

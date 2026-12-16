@@ -6,7 +6,41 @@
 //! over a single 3840x2160 `libx264` stream while preserving 100% backwards
 //! compatibility with single-output `--mirror-output` mode.
 
+use crate::native_protocol::{BTN_GRIP, BTN_SECONDARY, ControllerStatePacket};
 use schorl_panel::math::{Quat, Vec3};
+
+/// Quaternion dot product.
+pub fn quat_dot(a: Quat, b: Quat) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+}
+
+/// Normalize a quaternion when finite and non-degenerate.
+pub fn normalize_quat(q: Quat) -> Option<Quat> {
+    if !(q.x.is_finite() && q.y.is_finite() && q.z.is_finite() && q.w.is_finite()) {
+        return None;
+    }
+    let len_sq = quat_dot(q, q);
+    if !len_sq.is_finite() || len_sq <= 1e-12 {
+        return None;
+    }
+    let inv_len = len_sq.sqrt().recip();
+    Some(Quat::new(
+        q.x * inv_len,
+        q.y * inv_len,
+        q.z * inv_len,
+        q.w * inv_len,
+    ))
+}
+
+/// Flip the sign of `q` if needed so `quat_dot(reference, q) >= 0`, keeping
+/// quaternion trajectories continuous across the `q == -q` double cover.
+pub fn align_quat_hemisphere(q: Quat, reference: Quat) -> Quat {
+    if quat_dot(reference, q) < 0.0 {
+        Quat::new(-q.x, -q.y, -q.z, -q.w)
+    } else {
+        q
+    }
+}
 
 /// H.264 macroblock-aligned separation between atlas cells (zero bleed).
 pub const ATLAS_GUTTER_PX: u32 = 16;
@@ -327,6 +361,10 @@ pub struct CockpitPanelConfig {
     pub yaw_deg: f32,
     /// Panel local upward tilt pitch (degrees, positive tilts normal upward).
     pub pitch_deg: f32,
+    /// Panel center-local custom orientation offset applied after `(yaw_deg, pitch_deg)`.
+    /// Defaults to [`Quat::IDENTITY`] and is cleared on B/Y recenter, preset switch, or
+    /// explicit `--ctl panel-angle`.
+    pub orientation_offset: Quat,
     /// Optional per-panel capture ceiling override (`None` = auto from atlas cell budget).
     pub max_size_override: Option<(u32, u32)>,
     /// Current pixel width (used for aspect ratio).
@@ -340,6 +378,21 @@ impl CockpitPanelConfig {
     pub fn size_m(&self) -> [f32; 2] {
         let aspect = (self.pixel_w as f32 / self.pixel_h.max(1) as f32).clamp(0.4, 4.5);
         [self.width_m, self.width_m / aspect]
+    }
+
+    /// Base cockpit-local orientation from `(yaw_deg, pitch_deg)` without custom wrist offset.
+    pub fn base_local_quat(&self) -> Quat {
+        let q_yaw = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), self.yaw_deg.to_radians());
+        // Positive pitch_deg tilts panel normal (+Z) upward (+Y): right-handed X-axis angle is -pitch.
+        let q_pitch =
+            Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), (-self.pitch_deg).to_radians());
+        normalize_quat(q_yaw.mul(q_pitch)).unwrap_or(Quat::IDENTITY)
+    }
+
+    /// Whether this panel currently has a non-identity custom wrist orientation offset.
+    pub fn has_custom_orientation(&self) -> bool {
+        let q = normalize_quat(self.orientation_offset).unwrap_or(Quat::IDENTITY);
+        quat_dot(q, Quat::IDENTITY).abs() < 1.0 - 1e-5
     }
 
     /// Construct default panel config for `(window_id, output, role)`.
@@ -364,6 +417,7 @@ impl CockpitPanelConfig {
             offset_m: Vec3::ZERO,
             yaw_deg: role.default_yaw_deg(),
             pitch_deg: role.default_pitch_deg(),
+            orientation_offset: Quat::IDENTITY,
             max_size_override,
             pixel_w: default_pw,
             pixel_h: default_ph,
@@ -475,6 +529,7 @@ impl CockpitLayout {
                         p.yaw_deg = 0.0;
                         p.pitch_deg = 0.0;
                         p.offset_m = Vec3::ZERO;
+                        p.orientation_offset = Quat::IDENTITY;
                     }
                 }
             }
@@ -498,6 +553,7 @@ impl CockpitLayout {
                     p.yaw_deg = role.default_yaw_deg();
                     p.pitch_deg = role.default_pitch_deg();
                     p.offset_m = Vec3::ZERO;
+                    p.orientation_offset = Quat::IDENTITY;
                 }
             }
             CockpitPreset::CockpitLeft => {
@@ -520,6 +576,7 @@ impl CockpitLayout {
                     p.yaw_deg = role.default_yaw_deg();
                     p.pitch_deg = role.default_pitch_deg();
                     p.offset_m = Vec3::ZERO;
+                    p.orientation_offset = Quat::IDENTITY;
                 }
             }
             CockpitPreset::DualSide => {
@@ -542,6 +599,7 @@ impl CockpitLayout {
                     p.yaw_deg = role.default_yaw_deg();
                     p.pitch_deg = role.default_pitch_deg();
                     p.offset_m = Vec3::ZERO;
+                    p.orientation_offset = Quat::IDENTITY;
                 }
             }
         }
@@ -717,38 +775,56 @@ impl CockpitLayout {
         };
 
         let local_pos = base_pos.add(panel.offset_m);
-        let q_yaw = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), panel.yaw_deg.to_radians());
-        // Positive pitch_deg tilts panel normal (+Z) upward (+Y): right-handed X-axis angle is -pitch.
-        let q_pitch =
-            Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), (-panel.pitch_deg).to_radians());
-        let local_quat = q_yaw.mul(q_pitch);
+        let base_quat = panel.base_local_quat();
+        let offset_quat = normalize_quat(panel.orientation_offset).unwrap_or(Quat::IDENTITY);
+        let local_quat = normalize_quat(base_quat.mul(offset_quat)).unwrap_or(base_quat);
         (base_pos, local_pos, local_quat, size_m)
+    }
+
+    /// Compute the world-space pose for one panel relative to `anchor`.
+    pub fn panel_world_pose(&self, panel_idx: usize, anchor: HeadAnchor) -> Option<PanelWorldPose> {
+        let panel = self.panels.get(panel_idx)?;
+        let origin = Vec3::new(anchor.pos.x, anchor.pos.y.clamp(0.40, 2.40), anchor.pos.z);
+        let q_head = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), -anchor.forward_yaw);
+        let (_, local_pos, local_quat, size_m) = self.panel_local_pose(panel_idx);
+        let world_pos = origin.add(q_head.rotate(local_pos));
+        let world_quat = normalize_quat(q_head.mul(local_quat)).unwrap_or(Quat::IDENTITY);
+        Some(PanelWorldPose {
+            window_id: panel.window_id,
+            pos: world_pos,
+            quat: world_quat,
+            size_m,
+        })
     }
 
     /// Compute world-space poses for all enabled panels relative to `anchor`,
     /// preserving the exact relative stereo arrangement on recenter/mount/resume.
     pub fn compute_world_poses(&self, anchor: HeadAnchor) -> Vec<(usize, PanelWorldPose)> {
-        let origin = Vec3::new(anchor.pos.x, anchor.pos.y.clamp(0.40, 2.40), anchor.pos.z);
-        let q_head = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), -anchor.forward_yaw);
         let mut out = Vec::with_capacity(self.panels.len());
         for (idx, panel) in self.panels.iter().enumerate() {
             if !panel.enabled {
                 continue;
             }
-            let (_, local_pos, local_quat, size_m) = self.panel_local_pose(idx);
-            let world_pos = origin.add(q_head.rotate(local_pos));
-            let world_quat = q_head.mul(local_quat);
-            out.push((
-                idx,
-                PanelWorldPose {
-                    window_id: panel.window_id,
-                    pos: world_pos,
-                    quat: world_quat,
-                    size_m,
-                },
-            ));
+            if let Some(pose) = self.panel_world_pose(idx, anchor) {
+                out.push((idx, pose));
+            }
         }
         out
+    }
+
+    /// Clear custom wrist orientation offsets on all panels, restoring each panel
+    /// to its cockpit `(yaw_deg, pitch_deg)` orientation.
+    pub fn clear_custom_orientations(&mut self) {
+        for p in &mut self.panels {
+            p.orientation_offset = Quat::IDENTITY;
+        }
+    }
+
+    /// Clear the custom wrist orientation offset on a single panel.
+    pub fn clear_panel_custom_orientation(&mut self, panel_idx: usize) {
+        if let Some(p) = self.panels.get_mut(panel_idx) {
+            p.orientation_offset = Quat::IDENTITY;
+        }
     }
 
     /// Update a panel's local offset and facing yaw from a world-space grab target
@@ -777,6 +853,52 @@ impl CockpitLayout {
             offset.z.clamp(-2.5, 2.5),
         );
         p.yaw_deg = local_yaw.clamp(-85.0, 85.0);
+        p.orientation_offset = Quat::IDENTITY;
+    }
+
+    /// Update a grabbed panel's cockpit-local position offset and/or center-local
+    /// orientation offset from world-space targets without overwriting base
+    /// `(yaw_deg, pitch_deg)` hinge angles.
+    ///
+    /// Passing `None` for either component leaves that component frozen in place
+    /// (used during tracking loss).
+    pub fn update_panel_from_world_grab_pose(
+        &mut self,
+        panel_idx: usize,
+        anchor: HeadAnchor,
+        world_target: Option<Vec3>,
+        world_orientation: Option<Quat>,
+    ) {
+        if panel_idx >= self.panels.len() {
+            return;
+        }
+        let origin = Vec3::new(anchor.pos.x, anchor.pos.y.clamp(0.40, 2.40), anchor.pos.z);
+        let q_head = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), -anchor.forward_yaw);
+        let inv_head = q_head.conjugate();
+        let (base_pos, _, _, _) = self.panel_local_pose(panel_idx);
+
+        if let Some(target) = world_target
+            && target.x.is_finite()
+            && target.y.is_finite()
+            && target.z.is_finite()
+        {
+            let local_target = inv_head.rotate(target.sub(origin));
+            let offset = local_target.sub(base_pos);
+            self.panels[panel_idx].offset_m = Vec3::new(
+                offset.x.clamp(-3.0, 3.0),
+                offset.y.clamp(-2.0, 2.0),
+                offset.z.clamp(-2.5, 2.5),
+            );
+        }
+
+        if let Some(world_quat) = world_orientation.and_then(normalize_quat) {
+            let p = &mut self.panels[panel_idx];
+            let base_quat = p.base_local_quat();
+            let desired_local = inv_head.mul(world_quat);
+            if let Some(raw_offset) = normalize_quat(base_quat.conjugate().mul(desired_local)) {
+                p.orientation_offset = align_quat_hemisphere(raw_offset, p.orientation_offset);
+            }
+        }
     }
 
     /// Compute the 4 world-space corner points of a panel pose (useful for
@@ -796,6 +918,315 @@ impl CockpitLayout {
             pose.pos.add(pose.quat.rotate(local[2])),
             pose.pos.add(pose.quat.rotate(local[3])),
         ]
+    }
+}
+
+// =============================================================================
+// Shared Ray-Plane Hit Testing & Per-Panel Wrist Grab State Machine
+// =============================================================================
+
+/// Ray-plane intersection in panel local space using the exact normalized pose
+/// inverse shared with Quest 3's `mat4_inv_pose` + `traceWindows`.
+///
+/// Returns `Some((hit_t, local_u, local_v))` with `local_u, local_v in [0, 1]`
+/// (`v = 0` top, `v = 1` bottom).
+pub fn ray_intersect_panel(
+    origin: Vec3,
+    dir: Vec3,
+    win_pos: Vec3,
+    win_quat: Quat,
+    size_m: [f32; 2],
+) -> Option<(f32, f32, f32)> {
+    if !(origin.x.is_finite()
+        && origin.y.is_finite()
+        && origin.z.is_finite()
+        && dir.x.is_finite()
+        && dir.y.is_finite()
+        && dir.z.is_finite()
+        && size_m[0].is_finite()
+        && size_m[1].is_finite()
+        && size_m[0] > 1e-4
+        && size_m[1] > 1e-4)
+    {
+        return None;
+    }
+    let unit_q = normalize_quat(win_quat)?;
+    let inv_q = unit_q.conjugate();
+    let lro = inv_q.rotate(origin.sub(win_pos));
+    let lrd = inv_q.rotate(dir);
+    if lrd.z.abs() < 1e-5 {
+        return None;
+    }
+    let t = -lro.z / lrd.z;
+    if t <= 0.02 {
+        return None;
+    }
+    let lx = lro.x + lrd.x * t;
+    let ly = lro.y + lrd.y * t;
+    let hw = size_m[0] * 0.5;
+    let hh = size_m[1] * 0.5;
+    if lx.abs() <= hw && ly.abs() <= hh {
+        let u = (lx / size_m[0] + 0.5).clamp(0.0, 1.0);
+        let v = (0.5 - ly / size_m[1]).clamp(0.0, 1.0);
+        Some((t, u, v))
+    } else {
+        None
+    }
+}
+
+/// Anchored controller and panel world orientations captured when a grab starts
+/// (or re-anchored without jump after tracking recovery).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GrabOrientationAnchor {
+    /// Controller aim orientation quaternion in world space at anchor time.
+    pub start_ctrl_quat: Quat,
+    /// Panel world orientation quaternion at anchor time.
+    pub start_panel_quat: Quat,
+}
+
+/// Compute the panel's target world orientation from the controller's relative
+/// wrist rotation `q_curr * q_start^-1` applied to `start_panel_quat`.
+///
+/// Guarantees zero grab jump when `current_ctrl_quat == start_ctrl_quat` (even
+/// under quaternion sign negation `q <-> -q`) and maintains hemisphere continuity
+/// against `prev_panel_quat`.
+pub fn compute_relative_grab_orientation(
+    anchor: GrabOrientationAnchor,
+    current_ctrl_quat: Quat,
+    prev_panel_quat: Quat,
+) -> Option<Quat> {
+    let start_ctrl = normalize_quat(anchor.start_ctrl_quat)?;
+    let start_panel = normalize_quat(anchor.start_panel_quat)?;
+    let curr_ctrl = normalize_quat(current_ctrl_quat)?;
+    let delta_world = curr_ctrl.mul(start_ctrl.conjugate());
+    let raw = normalize_quat(delta_world.mul(start_panel))?;
+    Some(align_quat_hemisphere(raw, prev_panel_quat))
+}
+
+/// Active grip state for one panel in mirror cockpit mode.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MirrorGrab {
+    /// Grabbed panel `window_id`.
+    pub window_id: u32,
+    /// Owning controller hand (`0` = left, `1` = right).
+    pub hand: u8,
+    /// Current ray distance along controller aim ray (meters).
+    pub distance: f32,
+    /// World-space offset from ray hit point to panel center (`None` while ray tracking is lost).
+    pub pos_offset: Option<Vec3>,
+    /// Relative wrist orientation anchor (`None` while orientation tracking is lost).
+    pub ori_anchor: Option<GrabOrientationAnchor>,
+}
+
+/// Deterministic controller interaction state machine for multi-panel mirror mode.
+#[derive(Debug, Clone, Default)]
+pub struct MirrorControllerState {
+    grab: Option<MirrorGrab>,
+    prev_buttons: [u8; 2],
+}
+
+impl MirrorControllerState {
+    /// Create idle controller state.
+    pub const fn new() -> Self {
+        Self {
+            grab: None,
+            prev_buttons: [0; 2],
+        }
+    }
+
+    /// Currently grabbed `window_id`, if any.
+    pub fn active_grab_window_id(&self) -> Option<u32> {
+        self.grab.map(|g| g.window_id)
+    }
+
+    /// Cancel any active grab.
+    pub fn cancel_grab(&mut self) {
+        self.grab = None;
+    }
+
+    /// Cancel the active grab if it targets `window_id`.
+    pub fn cancel_grab_if_window(&mut self, window_id: u32) {
+        if self.grab.is_some_and(|g| g.window_id == window_id) {
+            self.grab = None;
+        }
+    }
+
+    /// Reset grab and button edge memory (e.g., on client connect/disconnect).
+    pub fn reset(&mut self) {
+        self.grab = None;
+        self.prev_buttons = [0; 2];
+    }
+
+    /// Process one [`ControllerStatePacket`] against `layout` and `last_centered_anchor`.
+    ///
+    /// Returns `true` when `SCENE_LAYOUT` should be pushed to Quest 3.
+    pub fn process_controller(
+        &mut self,
+        layout: &mut CockpitLayout,
+        last_centered_anchor: &mut Option<HeadAnchor>,
+        head_anchor: HeadAnchor,
+        has_head_pose: bool,
+        ctrl: ControllerStatePacket,
+    ) -> bool {
+        if ctrl.hand > 1 {
+            return false;
+        }
+        let hand_idx = usize::from(ctrl.hand);
+        let prev = self.prev_buttons[hand_idx];
+        self.prev_buttons[hand_idx] = ctrl.buttons;
+
+        let tracked_ray = ctrl
+            .tracked_ray()
+            .map(|(o, d)| (Vec3::new(o[0], o[1], o[2]), Vec3::new(d[0], d[1], d[2])));
+        let tracked_quat = ctrl
+            .tracked_aim_quat()
+            .map(|q| Quat::new(q[0], q[1], q[2], q[3]));
+
+        // B/Y (BTN_SECONDARY) rising edge: clear every panel's custom orientation
+        // and perform normal recenter (works even during controller tracking loss).
+        if (ctrl.buttons & BTN_SECONDARY) != 0 && (prev & BTN_SECONDARY) == 0 {
+            let anchor = if has_head_pose {
+                head_anchor
+            } else if let Some((origin, dir)) = tracked_ray {
+                HeadAnchor {
+                    pos: Vec3::new(origin.x, (origin.y + 0.14).clamp(0.85, 2.0), origin.z),
+                    forward_yaw: dir.x.atan2(-dir.z),
+                }
+            } else {
+                last_centered_anchor.unwrap_or(head_anchor)
+            };
+            self.grab = None;
+            layout.clear_custom_orientations();
+            *last_centered_anchor = Some(anchor);
+            return true;
+        }
+
+        let active_anchor = last_centered_anchor.unwrap_or(head_anchor);
+        let grip_now = (ctrl.buttons & BTN_GRIP) != 0;
+        let grip_prev = (prev & BTN_GRIP) != 0;
+
+        if let Some(active_grab) = self.grab.as_mut()
+            && active_grab.hand == ctrl.hand
+        {
+            if !grip_now {
+                self.grab = None;
+                return true;
+            }
+            let Some(pidx) = layout
+                .panels
+                .iter()
+                .position(|p| p.window_id == active_grab.window_id && p.enabled)
+            else {
+                self.grab = None;
+                return true;
+            };
+            let Some(cur_pose) = layout.panel_world_pose(pidx, active_anchor) else {
+                self.grab = None;
+                return true;
+            };
+
+            let mut changed = false;
+
+            // Position follow & stick resize/distance require active ray tracking;
+            // freeze on tracking loss and re-anchor cleanly with zero jump on recovery.
+            let world_target = if let Some((origin, dir)) = tracked_ray {
+                if ctrl.stick[0].is_finite() && ctrl.stick[0].abs() > 0.2 {
+                    let sx = ctrl.stick[0].clamp(-1.0, 1.0);
+                    layout.panels[pidx].width_m =
+                        (layout.panels[pidx].width_m * (1.0 + sx * 0.02)).clamp(0.45, 4.50);
+                    changed = true;
+                }
+                let offset = match active_grab.pos_offset {
+                    Some(off) => {
+                        if ctrl.stick[1].is_finite() && ctrl.stick[1].abs() > 0.15 {
+                            let sy = ctrl.stick[1].clamp(-1.0, 1.0);
+                            active_grab.distance =
+                                (active_grab.distance + sy * 0.03).clamp(0.55, 5.0);
+                        }
+                        off
+                    }
+                    None => {
+                        let proj = cur_pose.pos.sub(origin).dot(dir).clamp(0.55, 5.0);
+                        active_grab.distance = proj;
+                        let reanchored = cur_pose.pos.sub(origin.add(dir.scale(proj)));
+                        active_grab.pos_offset = Some(reanchored);
+                        reanchored
+                    }
+                };
+                Some(Vec3::new(
+                    origin.x + dir.x * active_grab.distance + offset.x,
+                    origin.y + dir.y * active_grab.distance + offset.y,
+                    origin.z + dir.z * active_grab.distance + offset.z,
+                ))
+            } else {
+                active_grab.pos_offset = None;
+                None
+            };
+
+            // Wrist orientation follow: requires active orientation tracking; freezes on
+            // tracking loss and re-anchors cleanly with zero jump when tracking returns.
+            let world_orientation = if let Some(curr_q) = tracked_quat {
+                match active_grab.ori_anchor {
+                    Some(anchor) => {
+                        compute_relative_grab_orientation(anchor, curr_q, cur_pose.quat)
+                    }
+                    None => {
+                        active_grab.ori_anchor = Some(GrabOrientationAnchor {
+                            start_ctrl_quat: curr_q,
+                            start_panel_quat: cur_pose.quat,
+                        });
+                        Some(cur_pose.quat)
+                    }
+                }
+            } else {
+                active_grab.ori_anchor = None;
+                None
+            };
+
+            if world_target.is_some() || world_orientation.is_some() {
+                layout.update_panel_from_world_grab_pose(
+                    pidx,
+                    active_anchor,
+                    world_target,
+                    world_orientation,
+                );
+                changed = true;
+            }
+            return changed;
+        }
+
+        if grip_now
+            && !grip_prev
+            && self.grab.is_none()
+            && let Some((origin, dir)) = tracked_ray
+        {
+            let current_poses = layout.compute_world_poses(active_anchor);
+            let mut best_hit: Option<(u32, f32, PanelWorldPose)> = None;
+            for &(_, pose) in &current_poses {
+                if let Some((hit_t, _, _)) =
+                    ray_intersect_panel(origin, dir, pose.pos, pose.quat, pose.size_m)
+                    && best_hit.is_none_or(|b| hit_t < b.1)
+                {
+                    best_hit = Some((pose.window_id, hit_t, pose));
+                }
+            }
+            if let Some((win_id, hit_t, pose)) = best_hit {
+                let hit_pt = origin.add(dir.scale(hit_t));
+                self.grab = Some(MirrorGrab {
+                    window_id: win_id,
+                    hand: ctrl.hand,
+                    distance: hit_t,
+                    pos_offset: Some(pose.pos.sub(hit_pt)),
+                    ori_anchor: tracked_quat.map(|q| GrabOrientationAnchor {
+                        start_ctrl_quat: q,
+                        start_panel_quat: pose.quat,
+                    }),
+                });
+                return true;
+            }
+        }
+
+        false
     }
 }
 
@@ -2237,5 +2668,913 @@ mod tests {
         layout.remove_panel("SCHORL-SIDE").unwrap();
         assert_eq!(layout.panels.len(), 1);
         assert!(layout.remove_panel("HDMI-A-1").is_err());
+    }
+
+    fn make_three_pane_layout() -> CockpitLayout {
+        let specs = vec![
+            MirrorPanelSpec::parse("SCHORL-MAIN:center").unwrap(),
+            MirrorPanelSpec::parse("SCHORL-SIDE:right").unwrap(),
+            MirrorPanelSpec::parse("SCHORL-BOTTOM:bottom").unwrap(),
+        ];
+        CockpitLayout::from_specs(
+            &specs,
+            DEFAULT_MAIN_WIDTH_M,
+            DEFAULT_MAIN_DISTANCE_M,
+            None,
+            ResolutionMode::Balanced,
+        )
+    }
+
+    fn tracked_flags() -> u8 {
+        use crate::native_protocol::{
+            CTRL_POSE_FLAGS_PRESENT, CTRL_POSE_ORIENTATION_TRACKED, CTRL_POSE_ORIENTATION_VALID,
+            CTRL_POSE_POSITION_TRACKED, CTRL_POSE_POSITION_VALID,
+        };
+        CTRL_POSE_FLAGS_PRESENT
+            | CTRL_POSE_ORIENTATION_VALID
+            | CTRL_POSE_POSITION_VALID
+            | CTRL_POSE_ORIENTATION_TRACKED
+            | CTRL_POSE_POSITION_TRACKED
+    }
+
+    fn dir_from_quat(q: Quat) -> [f32; 3] {
+        let d = normalize_quat(q)
+            .unwrap_or(Quat::IDENTITY)
+            .rotate(Vec3::new(0.0, 0.0, -1.0));
+        [d.x, d.y, d.z]
+    }
+
+    fn aim_quat_towards(origin: Vec3, target: Vec3, roll_rad: f32) -> Quat {
+        let v = target.sub(origin);
+        let len = v.length().max(1e-6);
+        let d = v.scale(1.0 / len);
+        let yaw = (-d.x).atan2(-d.z);
+        let horiz = (d.x * d.x + d.z * d.z).sqrt().max(1e-6);
+        let pitch = d.y.atan2(horiz);
+        let q_yaw = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), yaw);
+        let q_pitch = Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), pitch);
+        let q_roll = Quat::from_axis_angle(Vec3::new(0.0, 0.0, -1.0), roll_rad);
+        normalize_quat(q_yaw.mul(q_pitch).mul(q_roll)).unwrap()
+    }
+
+    fn ctrl_packet(
+        hand: u8,
+        buttons: u8,
+        pose_flags: u8,
+        origin: Vec3,
+        aim_quat: Quat,
+        stick: [f32; 2],
+    ) -> ControllerStatePacket {
+        ControllerStatePacket {
+            hand,
+            buttons,
+            pose_flags,
+            origin: [origin.x, origin.y, origin.z],
+            dir: dir_from_quat(aim_quat),
+            stick,
+            aim_quat: [aim_quat.x, aim_quat.y, aim_quat.z, aim_quat.w],
+        }
+    }
+
+    fn angular_diff_deg(a: Quat, b: Quat) -> f32 {
+        let dot = quat_dot(normalize_quat(a).unwrap(), normalize_quat(b).unwrap())
+            .abs()
+            .clamp(0.0, 1.0);
+        (2.0 * dot.acos()).to_degrees()
+    }
+
+    fn assert_vec_close(a: Vec3, b: Vec3, tol: f32, label: &str) {
+        assert!(
+            a.sub(b).length() <= tol,
+            "{label}: expected {b:?}, got {a:?} (dist={})",
+            a.sub(b).length()
+        );
+    }
+
+    #[test]
+    fn three_pane_independent_wrist_rotation_roll_and_non_roll_persists_after_release() {
+        let mut layout = make_three_pane_layout();
+        let head = HeadAnchor::default();
+        let mut centered = Some(head);
+        let mut ctrl = MirrorControllerState::new();
+        let origin = Vec3::new(0.15, 1.20, -0.25);
+
+        let initial = layout.compute_world_poses(head);
+        let init_center = initial[0].1;
+        let init_right = initial[1].1;
+        let init_bottom = initial[2].1;
+
+        // 1. Center panel: grab from a pre-rolled wrist (22 deg) -> zero jump, then pure roll +35 deg.
+        let q_c0 = aim_quat_towards(origin, init_center.pos, 22.0f32.to_radians());
+        assert!(ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(1, BTN_GRIP, tracked_flags(), origin, q_c0, [0.0, 0.0]),
+        ));
+        assert_eq!(ctrl.active_grab_window_id(), Some(init_center.window_id));
+        // Exact zero jump on grab start and on first held packet at the same wrist orientation.
+        let after_press = layout.panel_world_pose(0, head).unwrap();
+        assert_vec_close(after_press.pos, init_center.pos, 1e-5, "center press pos");
+        assert!(angular_diff_deg(after_press.quat, init_center.quat) < 1e-4);
+
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(1, BTN_GRIP, tracked_flags(), origin, q_c0, [0.0, 0.0]),
+        );
+        let after_hold0 = layout.panel_world_pose(0, head).unwrap();
+        assert_vec_close(after_hold0.pos, init_center.pos, 1e-5, "center hold0 pos");
+        assert!(angular_diff_deg(after_hold0.quat, init_center.quat) < 1e-4);
+
+        // Pure roll +35 deg around the aim ray (dir stays identical, so center position stays fixed!).
+        let q_c1 = aim_quat_towards(origin, init_center.pos, (22.0 + 35.0f32).to_radians());
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(1, BTN_GRIP, tracked_flags(), origin, q_c1, [0.0, 0.0]),
+        );
+        let expected_c_quat =
+            normalize_quat(q_c1.mul(q_c0.conjugate()).mul(init_center.quat)).unwrap();
+        let rolled_center = layout.panel_world_pose(0, head).unwrap();
+        assert_vec_close(
+            rolled_center.pos,
+            init_center.pos,
+            1e-5,
+            "center pure roll pos",
+        );
+        assert!(angular_diff_deg(rolled_center.quat, expected_c_quat) < 1e-3);
+        assert!(layout.panels[0].has_custom_orientation());
+
+        // Release persists orientation; subsequent non-grip wrist motion does not change it.
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(1, 0, tracked_flags(), origin, q_c1, [0.0, 0.0]),
+        );
+        assert_eq!(ctrl.active_grab_window_id(), None);
+        let q_away = aim_quat_towards(origin, Vec3::new(-1.0, 1.8, -1.0), -60.0f32.to_radians());
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(1, 0, tracked_flags(), origin, q_away, [0.0, 0.0]),
+        );
+        assert!(
+            angular_diff_deg(
+                layout.panel_world_pose(0, head).unwrap().quat,
+                expected_c_quat
+            ) < 1e-3
+        );
+        // Right and Bottom untouched!
+        assert!(
+            angular_diff_deg(
+                layout.panel_world_pose(1, head).unwrap().quat,
+                init_right.quat
+            ) < 1e-4
+        );
+        assert!(
+            angular_diff_deg(
+                layout.panel_world_pose(2, head).unwrap().quat,
+                init_bottom.quat
+            ) < 1e-4
+        );
+
+        // 2. Right panel: non-roll pitch (+20 deg) + yaw (-15 deg) relative wrist rotation.
+        let q_r0 = aim_quat_towards(origin, init_right.pos, 0.0);
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(1, BTN_GRIP, tracked_flags(), origin, q_r0, [0.0, 0.0]),
+        );
+        assert_eq!(ctrl.active_grab_window_id(), Some(init_right.window_id));
+        let delta_r = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), (-15.0f32).to_radians()).mul(
+            Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), 20.0f32.to_radians()),
+        );
+        let q_r1 = normalize_quat(delta_r.mul(q_r0)).unwrap();
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(1, BTN_GRIP, tracked_flags(), origin, q_r1, [0.0, 0.0]),
+        );
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(1, 0, tracked_flags(), origin, q_r1, [0.0, 0.0]),
+        );
+        let expected_r_quat = normalize_quat(delta_r.mul(init_right.quat)).unwrap();
+        assert!(
+            angular_diff_deg(
+                layout.panel_world_pose(1, head).unwrap().quat,
+                expected_r_quat
+            ) < 1e-3
+        );
+        // Center kept its +35 deg roll; Bottom still untouched.
+        assert!(
+            angular_diff_deg(
+                layout.panel_world_pose(0, head).unwrap().quat,
+                expected_c_quat
+            ) < 1e-3
+        );
+        assert!(
+            angular_diff_deg(
+                layout.panel_world_pose(2, head).unwrap().quat,
+                init_bottom.quat
+            ) < 1e-4
+        );
+
+        // 3. Bottom panel: compound 3-axis roll+pitch+yaw rotation.
+        let q_b0 = aim_quat_towards(origin, init_bottom.pos, -10.0f32.to_radians());
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(1, BTN_GRIP, tracked_flags(), origin, q_b0, [0.0, 0.0]),
+        );
+        assert_eq!(ctrl.active_grab_window_id(), Some(init_bottom.window_id));
+        let delta_b = Quat::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), (-28.0f32).to_radians())
+            .mul(Quat::from_axis_angle(
+                Vec3::new(1.0, 0.0, 0.0),
+                (-18.0f32).to_radians(),
+            ))
+            .mul(Quat::from_axis_angle(
+                Vec3::new(0.0, 1.0, 0.0),
+                12.0f32.to_radians(),
+            ));
+        let q_b1 = normalize_quat(delta_b.mul(q_b0)).unwrap();
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(1, BTN_GRIP, tracked_flags(), origin, q_b1, [0.0, 0.0]),
+        );
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(1, 0, tracked_flags(), origin, q_b1, [0.0, 0.0]),
+        );
+        let expected_b_quat = normalize_quat(delta_b.mul(init_bottom.quat)).unwrap();
+        assert!(
+            angular_diff_deg(
+                layout.panel_world_pose(2, head).unwrap().quat,
+                expected_b_quat
+            ) < 1e-3
+        );
+        assert!(
+            angular_diff_deg(
+                layout.panel_world_pose(0, head).unwrap().quat,
+                expected_c_quat
+            ) < 1e-3
+        );
+        assert!(
+            angular_diff_deg(
+                layout.panel_world_pose(1, head).unwrap().quat,
+                expected_r_quat
+            ) < 1e-3
+        );
+    }
+
+    #[test]
+    fn continuous_full_turn_sign_flip_and_regrab_produce_no_quaternion_jump() {
+        let mut layout = make_three_pane_layout();
+        let head = HeadAnchor::default();
+        let mut centered = Some(head);
+        let mut ctrl = MirrorControllerState::new();
+        let origin = Vec3::new(0.0, 1.32, 0.0);
+        let center_pos = layout.panel_world_pose(0, head).unwrap().pos;
+
+        let q0 = aim_quat_towards(origin, center_pos, 17.0f32.to_radians());
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(1, BTN_GRIP, tracked_flags(), origin, q0, [0.0, 0.0]),
+        );
+
+        let mut prev_quat = layout.panel_world_pose(0, head).unwrap().quat;
+        for step in 1..=72 {
+            let deg = 17.0 + (step as f32) * 5.0;
+            let mut q = aim_quat_towards(origin, center_pos, deg.to_radians());
+            // Deliberately flip wire quaternion double-cover sign every odd step.
+            if step % 2 == 1 {
+                q = Quat::new(-q.x, -q.y, -q.z, -q.w);
+            }
+            ctrl.process_controller(
+                &mut layout,
+                &mut centered,
+                head,
+                true,
+                ctrl_packet(1, BTN_GRIP, tracked_flags(), origin, q, [0.0, 0.0]),
+            );
+            let next_quat = layout.panel_world_pose(0, head).unwrap().quat;
+            let norm_sq = quat_dot(next_quat, next_quat);
+            assert!(
+                (norm_sq - 1.0).abs() < 1e-4,
+                "step {step} non-unit quat {next_quat:?}"
+            );
+            let step_dot = quat_dot(prev_quat, next_quat);
+            assert!(
+                step_dot > 0.99,
+                "step {step} quaternion jumped or flipped sign: dot={step_dot} prev={prev_quat:?} next={next_quat:?}"
+            );
+            assert!(
+                (angular_diff_deg(prev_quat, next_quat) - 5.0).abs() < 0.05,
+                "step {step} angular step expected ~5 deg, got {}",
+                angular_diff_deg(prev_quat, next_quat)
+            );
+            prev_quat = next_quat;
+        }
+
+        // Rotate to 120 deg, release, move wrist to -45 deg, re-grab -> zero jump, then add +30 deg.
+        let q120 = aim_quat_towards(origin, center_pos, (17.0 + 120.0f32).to_radians());
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(1, BTN_GRIP, tracked_flags(), origin, q120, [0.0, 0.0]),
+        );
+        let persisted_120 = layout.panel_world_pose(0, head).unwrap().quat;
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(1, 0, tracked_flags(), origin, q120, [0.0, 0.0]),
+        );
+
+        let q_regrab = aim_quat_towards(origin, center_pos, (-45.0f32).to_radians());
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(1, BTN_GRIP, tracked_flags(), origin, q_regrab, [0.0, 0.0]),
+        );
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(1, BTN_GRIP, tracked_flags(), origin, q_regrab, [0.0, 0.0]),
+        );
+        let after_regrab = layout.panel_world_pose(0, head).unwrap().quat;
+        assert!(
+            angular_diff_deg(after_regrab, persisted_120) < 1e-3,
+            "re-grab jumped!"
+        );
+
+        let q_plus30 = aim_quat_towards(origin, center_pos, (-15.0f32).to_radians());
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(1, BTN_GRIP, tracked_flags(), origin, q_plus30, [0.0, 0.0]),
+        );
+        let expected_150 = Quat::from_axis_angle(Vec3::new(0.0, 0.0, -1.0), 150.0f32.to_radians());
+        assert!(
+            angular_diff_deg(layout.panel_world_pose(0, head).unwrap().quat, expected_150) < 0.05
+        );
+    }
+
+    #[test]
+    fn by_clears_each_custom_orientation_and_still_recenters_without_head_lock() {
+        let mut layout = make_three_pane_layout();
+        let head_a = HeadAnchor::default();
+        let mut centered = Some(head_a);
+        let mut ctrl = MirrorControllerState::new();
+        let origin = Vec3::new(0.0, 1.32, 0.0);
+
+        // Give every panel (center, right, bottom) a distinct custom orientation.
+        for pidx in 0..3 {
+            let pos = layout.panel_world_pose(pidx, head_a).unwrap().pos;
+            let q0 = aim_quat_towards(origin, pos, 0.0);
+            let q1 = aim_quat_towards(origin, pos, ((pidx as f32 + 1.0) * 25.0).to_radians());
+            ctrl.process_controller(
+                &mut layout,
+                &mut centered,
+                head_a,
+                true,
+                ctrl_packet(1, BTN_GRIP, tracked_flags(), origin, q0, [0.0, 0.0]),
+            );
+            ctrl.process_controller(
+                &mut layout,
+                &mut centered,
+                head_a,
+                true,
+                ctrl_packet(1, BTN_GRIP, tracked_flags(), origin, q1, [0.0, 0.0]),
+            );
+            ctrl.process_controller(
+                &mut layout,
+                &mut centered,
+                head_a,
+                true,
+                ctrl_packet(1, 0, tracked_flags(), origin, q1, [0.0, 0.0]),
+            );
+            assert!(layout.panels[pidx].has_custom_orientation());
+        }
+
+        // Moving the head alone does NOT move or rotate panels (world-fixed, no head-lock).
+        let head_b = HeadAnchor {
+            pos: Vec3::new(0.75, 1.55, -0.40),
+            forward_yaw: 52.0f32.to_radians(),
+        };
+        let before_by = layout.compute_world_poses(centered.unwrap());
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head_b,
+            true,
+            ctrl_packet(1, 0, tracked_flags(), origin, Quat::IDENTITY, [0.0, 0.0]),
+        );
+        assert_eq!(centered, Some(head_a));
+        assert_eq!(layout.compute_world_poses(centered.unwrap()), before_by);
+
+        // Press B/Y -> clears each custom orientation AND performs normal recenter to head_b.
+        assert!(ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head_b,
+            true,
+            ctrl_packet(
+                1,
+                BTN_SECONDARY,
+                tracked_flags(),
+                origin,
+                Quat::IDENTITY,
+                [0.0, 0.0]
+            ),
+        ));
+        assert_eq!(centered, Some(head_b));
+        assert_eq!(ctrl.active_grab_window_id(), None);
+        for p in &layout.panels {
+            assert!(!p.has_custom_orientation());
+            assert_eq!(p.orientation_offset, Quat::IDENTITY);
+        }
+
+        // Poses match a fresh default cockpit recentered at head_b!
+        let fresh = make_three_pane_layout();
+        let expected = fresh.compute_world_poses(head_b);
+        let actual = layout.compute_world_poses(head_b);
+        for i in 0..3 {
+            assert_vec_close(actual[i].1.pos, expected[i].1.pos, 1e-4, "recentered pos");
+            assert!(angular_diff_deg(actual[i].1.quat, expected[i].1.quat) < 1e-3);
+        }
+    }
+
+    #[test]
+    fn tracking_loss_freezes_without_drift_and_recovers_with_zero_jump() {
+        use crate::native_protocol::{
+            CTRL_POSE_FLAGS_PRESENT, CTRL_POSE_ORIENTATION_TRACKED, CTRL_POSE_ORIENTATION_VALID,
+            CTRL_POSE_POSITION_TRACKED, CTRL_POSE_POSITION_VALID,
+        };
+
+        let mut layout = make_three_pane_layout();
+        let head = HeadAnchor::default();
+        let mut centered = Some(head);
+        let mut ctrl = MirrorControllerState::new();
+        let origin = Vec3::new(0.0, 1.32, 0.0);
+        let center_pos = layout.panel_world_pose(0, head).unwrap().pos;
+
+        let q0 = aim_quat_towards(origin, center_pos, 0.0);
+        let q1 = aim_quat_towards(origin, center_pos, 25.0f32.to_radians());
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(1, BTN_GRIP, tracked_flags(), origin, q0, [0.0, 0.0]),
+        );
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(1, BTN_GRIP, tracked_flags(), origin, q1, [0.0, 0.0]),
+        );
+        let frozen_pose = layout.panel_world_pose(0, head).unwrap();
+        let frozen_width = layout.panels[0].width_m;
+
+        // Full tracking loss with wild garbage pose & NaN/Inf sticks -> panel stays bit-for-bit frozen!
+        let wild_q = Quat::from_axis_angle(Vec3::new(1.0, 1.0, 0.0).scale(0.70710677), 1.4);
+        let changed = ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ControllerStatePacket {
+                hand: 1,
+                buttons: BTN_GRIP,
+                pose_flags: CTRL_POSE_FLAGS_PRESENT,
+                origin: [5.0, -3.0, 9.0],
+                dir: [1.0, 0.0, 0.0],
+                stick: [f32::INFINITY, f32::NAN],
+                aim_quat: [wild_q.x, wild_q.y, wild_q.z, wild_q.w],
+            },
+        );
+        assert!(!changed);
+        assert_eq!(layout.panel_world_pose(0, head).unwrap(), frozen_pose);
+        assert_eq!(layout.panels[0].width_m, frozen_width);
+
+        // Orientation valid-but-untracked (OpenXR 1.1 inferred pose) -> still frozen!
+        let ori_inferred_flags = CTRL_POSE_FLAGS_PRESENT
+            | CTRL_POSE_POSITION_VALID
+            | CTRL_POSE_POSITION_TRACKED
+            | CTRL_POSE_ORIENTATION_VALID;
+        assert!(!ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(
+                1,
+                BTN_GRIP,
+                ori_inferred_flags,
+                Vec3::new(0.8, 1.8, -0.1),
+                wild_q,
+                [0.9, 0.9],
+            ),
+        ));
+        assert_eq!(layout.panel_world_pose(0, head).unwrap(), frozen_pose);
+
+        // Position untracked while IMU orientation remains tracked -> position stays frozen,
+        // orientation re-anchors with zero jump on first tracked frame, then rolls +10 deg smoothly!
+        let pos_lost_imu_ok = CTRL_POSE_FLAGS_PRESENT
+            | CTRL_POSE_POSITION_VALID
+            | CTRL_POSE_ORIENTATION_VALID
+            | CTRL_POSE_ORIENTATION_TRACKED;
+        let q_imu0 = aim_quat_towards(origin, center_pos, (-30.0f32).to_radians());
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(
+                1,
+                BTN_GRIP,
+                pos_lost_imu_ok,
+                Vec3::new(3.0, 3.0, 3.0),
+                q_imu0,
+                [0.0, 0.0],
+            ),
+        );
+        let after_imu_reanchor = layout.panel_world_pose(0, head).unwrap();
+        assert_vec_close(
+            after_imu_reanchor.pos,
+            frozen_pose.pos,
+            1e-5,
+            "pos stays frozen",
+        );
+        assert!(angular_diff_deg(after_imu_reanchor.quat, frozen_pose.quat) < 1e-4);
+
+        let q_imu1 = aim_quat_towards(origin, center_pos, (-20.0f32).to_radians());
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(
+                1,
+                BTN_GRIP,
+                pos_lost_imu_ok,
+                Vec3::new(4.0, -2.0, 1.0),
+                q_imu1,
+                [0.0, 0.0],
+            ),
+        );
+        let after_imu_roll = layout.panel_world_pose(0, head).unwrap();
+        assert_vec_close(
+            after_imu_roll.pos,
+            frozen_pose.pos,
+            1e-5,
+            "pos still frozen",
+        );
+        let expected_35 = Quat::from_axis_angle(Vec3::new(0.0, 0.0, -1.0), 35.0f32.to_radians());
+        assert!(angular_diff_deg(after_imu_roll.quat, expected_35) < 0.05);
+
+        // Full tracking returns at a completely different hand position -> zero jump on recovery!
+        let new_origin = Vec3::new(-0.3, 1.1, 0.2);
+        let q_rec = aim_quat_towards(new_origin, after_imu_roll.pos, 50.0f32.to_radians());
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(1, BTN_GRIP, tracked_flags(), new_origin, q_rec, [0.0, 0.0]),
+        );
+        let recovered = layout.panel_world_pose(0, head).unwrap();
+        assert_vec_close(
+            recovered.pos,
+            after_imu_roll.pos,
+            1e-4,
+            "zero jump on recovery",
+        );
+
+        // Releasing grip while tracking is lost still releases cleanly and preserves pose!
+        assert!(ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(
+                1,
+                0,
+                CTRL_POSE_FLAGS_PRESENT,
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                [0.0, 0.0]
+            ),
+        ));
+        assert_eq!(ctrl.active_grab_window_id(), None);
+        assert_eq!(layout.panel_world_pose(0, head).unwrap(), recovered);
+
+        // B/Y while untracked still clears custom orientation and recenters cleanly.
+        assert!(ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(
+                1,
+                BTN_SECONDARY,
+                CTRL_POSE_FLAGS_PRESENT,
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                [0.0, 0.0],
+            ),
+        ));
+        assert!(!layout.panels[0].has_custom_orientation());
+    }
+
+    #[test]
+    fn preserves_grip_movement_distance_scale_other_hand_and_backward_compat() {
+        let mut layout = make_three_pane_layout();
+        let head = HeadAnchor::default();
+        let mut centered = Some(head);
+        let mut ctrl = MirrorControllerState::new();
+        let origin = Vec3::new(0.0, 1.32, 0.0);
+        let init_center = layout.panel_world_pose(0, head).unwrap();
+        let init_width = layout.panels[0].width_m;
+
+        // Right hand grabs Center, pushes stick Y (farther) & stick X (wider) & moves right +0.25m.
+        let q0 = aim_quat_towards(origin, init_center.pos, 0.0);
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(1, BTN_GRIP, tracked_flags(), origin, q0, [0.0, 0.0]),
+        );
+        let moved_origin = Vec3::new(0.25, 1.32, 0.0);
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(1, BTN_GRIP, tracked_flags(), moved_origin, q0, [0.8, 0.8]),
+        );
+        let moved_center = layout.panel_world_pose(0, head).unwrap();
+        assert!((moved_center.pos.x - (init_center.pos.x + 0.25)).abs() < 1e-4);
+        assert!(
+            moved_center.pos.z < init_center.pos.z - 0.01,
+            "stick Y pushed farther"
+        );
+        assert!(
+            layout.panels[0].width_m > init_width,
+            "stick X scaled wider"
+        );
+
+        // Other hand (left = 0) pressing grip and moving must NOT steal or disturb right hand's grab.
+        let before_left = layout.panel_world_pose(0, head).unwrap();
+        let right_pos = layout.panel_world_pose(1, head).unwrap().pos;
+        let q_left = aim_quat_towards(origin, right_pos, 40.0f32.to_radians());
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(0, BTN_GRIP, tracked_flags(), origin, q_left, [0.0, 0.0]),
+        );
+        assert_eq!(ctrl.active_grab_window_id(), Some(init_center.window_id));
+        assert_eq!(layout.panel_world_pose(0, head).unwrap(), before_left);
+        // Invalid hand index (> 1) ignored safely.
+        assert!(!ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(
+                9,
+                BTN_SECONDARY,
+                tracked_flags(),
+                origin,
+                q_left,
+                [0.0, 0.0]
+            ),
+        ));
+        assert_eq!(ctrl.active_grab_window_id(), Some(init_center.window_id));
+
+        // Release both hands, then left hand grabs & rotates Right panel independently.
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(1, 0, tracked_flags(), moved_origin, q0, [0.0, 0.0]),
+        );
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(0, 0, tracked_flags(), origin, q_left, [0.0, 0.0]),
+        );
+        let init_right = layout.panel_world_pose(1, head).unwrap();
+        let q_l0 = aim_quat_towards(origin, init_right.pos, 0.0);
+        let q_l1 = aim_quat_towards(origin, init_right.pos, (-20.0f32).to_radians());
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(0, BTN_GRIP, tracked_flags(), origin, q_l0, [0.0, 0.0]),
+        );
+        assert_eq!(ctrl.active_grab_window_id(), Some(init_right.window_id));
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(0, BTN_GRIP, tracked_flags(), origin, q_l1, [0.0, 0.0]),
+        );
+        assert!(layout.panels[1].has_custom_orientation());
+        ctrl.process_controller(
+            &mut layout,
+            &mut centered,
+            head,
+            true,
+            ctrl_packet(0, 0, tracked_flags(), origin, q_l1, [0.0, 0.0]),
+        );
+
+        // Legacy client (`pose_flags == 0`) with invalid zero aim_quat: moves cleanly, freezes orientation!
+        let before_legacy = layout.panel_world_pose(2, head).unwrap();
+        let b_dir = before_legacy.pos.sub(origin);
+        let b_dir = b_dir.scale(1.0 / b_dir.length());
+        let legacy_start = ControllerStatePacket {
+            hand: 1,
+            buttons: BTN_GRIP,
+            pose_flags: 0,
+            origin: [origin.x, origin.y, origin.z],
+            dir: [b_dir.x, b_dir.y, b_dir.z],
+            stick: [0.0, 0.0],
+            aim_quat: [0.0, 0.0, 0.0, 0.0],
+        };
+        assert!(ctrl.process_controller(&mut layout, &mut centered, head, true, legacy_start));
+        assert_eq!(ctrl.active_grab_window_id(), Some(before_legacy.window_id));
+        let mut legacy_move = legacy_start;
+        legacy_move.origin = [origin.x - 0.15, origin.y, origin.z];
+        assert!(ctrl.process_controller(&mut layout, &mut centered, head, true, legacy_move));
+        let after_legacy = layout.panel_world_pose(2, head).unwrap();
+        assert!((after_legacy.pos.x - (before_legacy.pos.x - 0.15)).abs() < 1e-4);
+        assert!(angular_diff_deg(after_legacy.quat, before_legacy.quat) < 1e-4);
+
+        // Explicit panel-angle clear & preset clear reset custom orientation offsets.
+        layout.clear_panel_custom_orientation(1);
+        assert!(!layout.panels[1].has_custom_orientation());
+        layout.apply_preset(CockpitPreset::CockpitRight);
+        assert!(layout.panels.iter().all(|p| !p.has_custom_orientation()));
+    }
+
+    #[test]
+    fn host_ray_projection_matches_quest_renderer_inv_model_on_rotated_panels() {
+        // Exact replica of `openxr_app.cpp::mat4_inv_pose` + `traceWindows` GLSL projection.
+        fn quest_renderer_ray_intersect(
+            ro: Vec3,
+            rd: Vec3,
+            pose: &PanelWorldPose,
+        ) -> Option<(f32, f32, f32)> {
+            let (mut qx, mut qy, mut qz, mut qw) =
+                (pose.quat.x, pose.quat.y, pose.quat.z, pose.quat.w);
+            let len = (qx * qx + qy * qy + qz * qz + qw * qw).sqrt();
+            if len > 1e-6 {
+                qx /= len;
+                qy /= len;
+                qz /= len;
+                qw /= len;
+            } else {
+                qx = 0.0;
+                qy = 0.0;
+                qz = 0.0;
+                qw = 1.0;
+            }
+            let (xx, yy, zz) = (qx * qx, qy * qy, qz * qz);
+            let (xy, xz, yz) = (qx * qy, qx * qz, qy * qz);
+            let (wx, wy, wz) = (qw * qx, qw * qy, qw * qz);
+            let r00 = 1.0 - 2.0 * (yy + zz);
+            let r10 = 2.0 * (xy + wz);
+            let r20 = 2.0 * (xz - wy);
+            let r01 = 2.0 * (xy - wz);
+            let r11 = 1.0 - 2.0 * (xx + zz);
+            let r21 = 2.0 * (yz + wx);
+            let r02 = 2.0 * (xz + wy);
+            let r12 = 2.0 * (yz - wx);
+            let r22 = 1.0 - 2.0 * (xx + yy);
+
+            let dx = ro.x - pose.pos.x;
+            let dy = ro.y - pose.pos.y;
+            let dz = ro.z - pose.pos.z;
+            let lro = Vec3::new(
+                r00 * dx + r10 * dy + r20 * dz,
+                r01 * dx + r11 * dy + r21 * dz,
+                r02 * dx + r12 * dy + r22 * dz,
+            );
+            let lrd = Vec3::new(
+                r00 * rd.x + r10 * rd.y + r20 * rd.z,
+                r01 * rd.x + r11 * rd.y + r21 * rd.z,
+                r02 * rd.x + r12 * rd.y + r22 * rd.z,
+            );
+            if lrd.z.abs() < 1e-5 {
+                return None;
+            }
+            let t = -lro.z / lrd.z;
+            if t <= 0.02 {
+                return None;
+            }
+            let lx = lro.x + lrd.x * t;
+            let ly = lro.y + lrd.y * t;
+            if lx.abs() <= pose.size_m[0] * 0.5 && ly.abs() <= pose.size_m[1] * 0.5 {
+                let u = (lx / pose.size_m[0] + 0.5).clamp(0.0, 1.0);
+                let v = (0.5 - ly / pose.size_m[1]).clamp(0.0, 1.0);
+                Some((t, u, v))
+            } else {
+                None
+            }
+        }
+
+        let mut layout = make_three_pane_layout();
+        let head = HeadAnchor {
+            pos: Vec3::new(0.2, 1.4, -0.1),
+            forward_yaw: 28.0f32.to_radians(),
+        };
+        // Apply arbitrary compound 3D rotations (including 90 deg roll, pitch, yaw) to each pane.
+        layout.panels[0].orientation_offset = normalize_quat(
+            Quat::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), std::f32::consts::FRAC_PI_2)
+                .mul(Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), 0.35)),
+        )
+        .unwrap();
+        layout.panels[1].orientation_offset = normalize_quat(
+            Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), -0.4)
+                .mul(Quat::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), -0.65)),
+        )
+        .unwrap();
+        layout.panels[2].orientation_offset = normalize_quat(
+            Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), 0.45)
+                .mul(Quat::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), 0.5)),
+        )
+        .unwrap();
+
+        let poses = layout.compute_world_poses(head);
+        let ro = head.pos;
+        for (_, pose) in &poses {
+            for iu in [-0.4f32, -0.15, 0.0, 0.25, 0.45, 0.7] {
+                for iv in [-0.4f32, 0.0, 0.3, 0.65] {
+                    let local_pt = Vec3::new(iu * pose.size_m[0], iv * pose.size_m[1], 0.0);
+                    let world_pt = pose.pos.add(pose.quat.rotate(local_pt));
+                    let v = world_pt.sub(ro);
+                    let rd = v.scale(1.0 / v.length());
+                    let host = ray_intersect_panel(ro, rd, pose.pos, pose.quat, pose.size_m);
+                    let quest = quest_renderer_ray_intersect(ro, rd, pose);
+                    match (host, quest) {
+                        (Some((ht, hu, hv)), Some((qt, qu, qv))) => {
+                            assert!((ht - qt).abs() < 1e-4, "t mismatch: {ht} vs {qt}");
+                            assert!((hu - qu).abs() < 1e-5, "u mismatch: {hu} vs {qu}");
+                            assert!((hv - qv).abs() < 1e-5, "v mismatch: {hv} vs {qv}");
+                        }
+                        (None, None) => {}
+                        other => panic!("host/renderer hit mismatch: {other:?}"),
+                    }
+                }
+            }
+        }
     }
 }

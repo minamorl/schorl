@@ -64,6 +64,22 @@ pub const BTN_PRIMARY: u8 = 1 << 2;
 /// Secondary face button (B / Y) — used for recentering.
 pub const BTN_SECONDARY: u8 = 1 << 3;
 
+/// OpenXR 1.1 `XrSpaceLocationFlagBits` bitmask carried in `0x81` payload byte 2.
+///
+/// Legacy clients leave byte 2 as `0` (`CTRL_POSE_FLAGS_PRESENT` unset). New clients
+/// set `CTRL_POSE_FLAGS_PRESENT` together with the exact OpenXR 1.1 validity and
+/// active-tracking bits so the host freezes pose updates on tracking loss while old
+/// hosts continue reading the unchanged 52-byte `0x81` packet without error.
+pub const CTRL_POSE_ORIENTATION_VALID: u8 = 1 << 0;
+/// OpenXR `XR_SPACE_LOCATION_POSITION_VALID_BIT`.
+pub const CTRL_POSE_POSITION_VALID: u8 = 1 << 1;
+/// OpenXR `XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT`.
+pub const CTRL_POSE_ORIENTATION_TRACKED: u8 = 1 << 2;
+/// OpenXR `XR_SPACE_LOCATION_POSITION_TRACKED_BIT`.
+pub const CTRL_POSE_POSITION_TRACKED: u8 = 1 << 3;
+/// Presence marker distinguishing explicit OpenXR tracking bits from legacy `0`.
+pub const CTRL_POSE_FLAGS_PRESENT: u8 = 1 << 7;
+
 /// One window entry inside [`MSG_SCENE_LAYOUT`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SceneWindowEntry {
@@ -92,6 +108,9 @@ pub struct ControllerStatePacket {
     pub hand: u8,
     /// Bitmask of `BTN_*`.
     pub buttons: u8,
+    /// Optional OpenXR 1.1 `XrSpaceLocationFlagBits` (`CTRL_POSE_*`) from payload byte 2.
+    /// Zero when sent by an older client that did not populate location flags.
+    pub pose_flags: u8,
     /// World-space aim ray origin in meters.
     pub origin: [f32; 3],
     /// World-space unit aim ray direction.
@@ -100,6 +119,71 @@ pub struct ControllerStatePacket {
     pub stick: [f32; 2],
     /// Controller aim orientation quaternion `(x, y, z, w)`.
     pub aim_quat: [f32; 4],
+}
+
+impl ControllerStatePacket {
+    /// Whether the sender explicitly reported OpenXR location validity/tracking bits.
+    pub const fn has_explicit_pose_flags(&self) -> bool {
+        (self.pose_flags & CTRL_POSE_FLAGS_PRESENT) != 0
+    }
+
+    /// Whether the aim ray (`origin` + `dir`) is valid and actively tracked.
+    ///
+    /// When `CTRL_POSE_FLAGS_PRESENT` is set, both position and orientation must be
+    /// valid and actively tracked (the aim ray direction is derived from aim orientation).
+    /// Legacy clients (`pose_flags == 0`) are accepted when `origin` and `dir` are finite
+    /// and non-degenerate.
+    pub fn tracked_ray(&self) -> Option<([f32; 3], [f32; 3])> {
+        if self.has_explicit_pose_flags() {
+            const REQUIRED: u8 = CTRL_POSE_POSITION_VALID
+                | CTRL_POSE_POSITION_TRACKED
+                | CTRL_POSE_ORIENTATION_VALID
+                | CTRL_POSE_ORIENTATION_TRACKED;
+            if (self.pose_flags & REQUIRED) != REQUIRED {
+                return None;
+            }
+        }
+        if !self.origin.iter().chain(&self.dir).all(|v| v.is_finite()) {
+            return None;
+        }
+        let len_sq =
+            self.dir[0] * self.dir[0] + self.dir[1] * self.dir[1] + self.dir[2] * self.dir[2];
+        if !len_sq.is_finite() || len_sq <= 1e-10 {
+            return None;
+        }
+        let inv = len_sq.sqrt().recip();
+        Some((
+            self.origin,
+            [self.dir[0] * inv, self.dir[1] * inv, self.dir[2] * inv],
+        ))
+    }
+
+    /// Return the normalized controller orientation quaternion `(x, y, z, w)` when
+    /// orientation is valid, actively tracked, finite, and near unit length.
+    ///
+    /// Returns `None` on tracking loss, NaN/Inf, zero quaternion, or wild non-unit input.
+    pub fn tracked_aim_quat(&self) -> Option<[f32; 4]> {
+        if self.has_explicit_pose_flags() {
+            const REQUIRED: u8 = CTRL_POSE_ORIENTATION_VALID | CTRL_POSE_ORIENTATION_TRACKED;
+            if (self.pose_flags & REQUIRED) != REQUIRED {
+                return None;
+            }
+        }
+        if !self.aim_quat.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let len_sq: f32 = self.aim_quat.iter().map(|v| v * v).sum();
+        if !len_sq.is_finite() || !(0.5..=1.5).contains(&len_sq) {
+            return None;
+        }
+        let inv = len_sq.sqrt().recip();
+        Some([
+            self.aim_quat[0] * inv,
+            self.aim_quat[1] * inv,
+            self.aim_quat[2] * inv,
+            self.aim_quat[3] * inv,
+        ])
+    }
 }
 
 /// Shader compile status returned by Quest 3 (`0x83`).
@@ -253,6 +337,31 @@ pub fn write_host_cursor(
     write_packet(writer, MSG_HOST_CURSOR, 0, &payload)
 }
 
+/// Encode and write a `0x81 CONTROLLER_STATE` packet (fixed 52-byte payload).
+pub fn write_controller_state(
+    writer: &mut impl Write,
+    packet: &ControllerStatePacket,
+) -> io::Result<()> {
+    let mut payload = Vec::with_capacity(52);
+    payload.push(packet.hand);
+    payload.push(packet.buttons);
+    payload.push(packet.pose_flags);
+    payload.push(0);
+    for v in packet.origin {
+        payload.extend_from_slice(&v.to_be_bytes());
+    }
+    for v in packet.dir {
+        payload.extend_from_slice(&v.to_be_bytes());
+    }
+    for v in packet.stick {
+        payload.extend_from_slice(&v.to_be_bytes());
+    }
+    for v in packet.aim_quat {
+        payload.extend_from_slice(&v.to_be_bytes());
+    }
+    write_packet(writer, MSG_CONTROLLER_STATE, 0, &payload)
+}
+
 /// Read one framed packet from Quest 3 and decode it into [`ClientMessage`].
 pub fn read_client_message(reader: &mut impl Read) -> io::Result<Option<ClientMessage>> {
     let mut header = [0u8; 12];
@@ -291,6 +400,7 @@ pub fn read_client_message(reader: &mut impl Read) -> io::Result<Option<ClientMe
             Ok(Some(ClientMessage::Controller(ControllerStatePacket {
                 hand: payload[0],
                 buttons: payload[1],
+                pose_flags: payload[2],
                 origin: [
                     f32_at(&payload, 4),
                     f32_at(&payload, 8),
@@ -467,5 +577,97 @@ mod tests {
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn controller_state_preserves_52_byte_base_packet_and_openxr_location_flags() {
+        let half_rt2 = std::f32::consts::FRAC_1_SQRT_2;
+        let full_flags = CTRL_POSE_FLAGS_PRESENT
+            | CTRL_POSE_ORIENTATION_VALID
+            | CTRL_POSE_POSITION_VALID
+            | CTRL_POSE_ORIENTATION_TRACKED
+            | CTRL_POSE_POSITION_TRACKED;
+        let pkt = ControllerStatePacket {
+            hand: 1,
+            buttons: BTN_GRIP,
+            pose_flags: full_flags,
+            origin: [0.2, 1.25, -0.3],
+            dir: [0.0, 0.0, -1.0],
+            stick: [0.25, -0.5],
+            aim_quat: [0.0, 0.0, half_rt2, half_rt2],
+        };
+
+        let mut wire = Vec::new();
+        write_controller_state(&mut wire, &pkt).expect("encode controller");
+        assert_eq!(&wire[0..4], b"SCNL");
+        assert_eq!(wire[4], MSG_CONTROLLER_STATE);
+        // Exact 12-byte header + 52-byte base payload preserved for old-host compatibility.
+        assert_eq!(wire.len(), 12 + 52);
+        assert_eq!(
+            u32::from_be_bytes([wire[8], wire[9], wire[10], wire[11]]),
+            52
+        );
+        assert_eq!(wire[12], 1);
+        assert_eq!(wire[13], BTN_GRIP);
+        assert_eq!(wire[14], full_flags);
+        assert_eq!(wire[15], 0);
+
+        let mut cursor = Cursor::new(wire);
+        let decoded = match read_client_message(&mut cursor)
+            .expect("decode")
+            .expect("some")
+        {
+            ClientMessage::Controller(c) => c,
+            other => panic!("unexpected: {other:?}"),
+        };
+        assert_eq!(decoded, pkt);
+        assert!(decoded.has_explicit_pose_flags());
+        assert!(decoded.tracked_ray().is_some());
+        let q = decoded.tracked_aim_quat().expect("tracked quat");
+        let norm_sq: f32 = q.iter().map(|v| v * v).sum();
+        assert!((norm_sq - 1.0).abs() < 1e-5);
+
+        // Legacy packet (`pose_flags == 0`): valid unit quat accepted; invalid quat rejected safely.
+        let mut legacy_valid = pkt;
+        legacy_valid.pose_flags = 0;
+        assert!(!legacy_valid.has_explicit_pose_flags());
+        assert!(legacy_valid.tracked_ray().is_some());
+        assert!(legacy_valid.tracked_aim_quat().is_some());
+
+        let mut legacy_zero_quat = legacy_valid;
+        legacy_zero_quat.aim_quat = [0.0; 4];
+        assert!(legacy_zero_quat.tracked_ray().is_some());
+        assert!(legacy_zero_quat.tracked_aim_quat().is_none());
+
+        let mut legacy_nan_quat = legacy_valid;
+        legacy_nan_quat.aim_quat = [f32::NAN, 0.0, 0.0, 1.0];
+        assert!(legacy_nan_quat.tracked_aim_quat().is_none());
+
+        let mut legacy_unnorm_quat = legacy_valid;
+        legacy_unnorm_quat.aim_quat = [3.0, 0.0, 0.0, 0.0];
+        assert!(legacy_unnorm_quat.tracked_aim_quat().is_none());
+
+        // OpenXR 1.1 tracking loss states: VALID without TRACKED must not drive pose updates.
+        let mut ori_untracked = pkt;
+        ori_untracked.pose_flags = CTRL_POSE_FLAGS_PRESENT
+            | CTRL_POSE_POSITION_VALID
+            | CTRL_POSE_POSITION_TRACKED
+            | CTRL_POSE_ORIENTATION_VALID;
+        assert!(ori_untracked.tracked_aim_quat().is_none());
+        assert!(ori_untracked.tracked_ray().is_none());
+
+        // Position untracked while IMU orientation remains valid+tracked: ray frozen, quat available.
+        let mut pos_untracked_imu_ok = pkt;
+        pos_untracked_imu_ok.pose_flags = CTRL_POSE_FLAGS_PRESENT
+            | CTRL_POSE_POSITION_VALID
+            | CTRL_POSE_ORIENTATION_VALID
+            | CTRL_POSE_ORIENTATION_TRACKED;
+        assert!(pos_untracked_imu_ok.tracked_ray().is_none());
+        assert!(pos_untracked_imu_ok.tracked_aim_quat().is_some());
+
+        // Non-finite payload values are rejected even when all location bits are set.
+        let mut nan_origin = pkt;
+        nan_origin.origin[0] = f32::INFINITY;
+        assert!(nan_origin.tracked_ray().is_none());
     }
 }
