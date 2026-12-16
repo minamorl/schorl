@@ -1,6 +1,43 @@
+import com.android.build.api.artifact.ArtifactTransformationRequest
+import com.android.build.api.artifact.SingleArtifact
+import javax.inject.Inject
+import org.gradle.api.file.FileSystemOperations
+import org.gradle.process.ExecOperations
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+abstract class SignQuestApks @Inject constructor(
+    private val exec: ExecOperations,
+    private val files: FileSystemOperations,
+) : DefaultTask() {
+    @get:InputDirectory
+    abstract val unsignedApks: DirectoryProperty
+
+    @get:OutputDirectory
+    abstract val signedApks: DirectoryProperty
+
+    @get:InputFile
+    abstract val signScript: RegularFileProperty
+
+    @get:Internal
+    abstract val transformation: Property<ArtifactTransformationRequest<SignQuestApks>>
+
+    @TaskAction
+    fun sign() {
+        // A failed build must not leave an APK from a previous signing configuration.
+        files.delete { delete(signedApks) }
+        transformation.get().submit(this) { artifact ->
+            val input = File(artifact.outputFile)
+            val output = signedApks.file(input.nameWithoutExtension.removeSuffix("-unsigned") + ".apk").get().asFile
+            exec.exec {
+                commandLine("bash", signScript.get().asFile, input, output)
+            }
+            output
+        }
+    }
 }
 
 android {
@@ -47,6 +84,9 @@ android {
     }
 
     buildTypes {
+        configureEach {
+            signingConfig = null
+        }
         release {
             isMinifyEnabled = false
         }
@@ -55,6 +95,18 @@ android {
     testOptions {
         unitTests.isReturnDefaultValues = true
     }
+}
+
+androidComponents.onVariants { variant ->
+    val variantName = variant.name.replaceFirstChar(Char::uppercaseChar)
+    val signApks = tasks.register<SignQuestApks>("signQuest${variantName}Apks") {
+        signScript.set(rootProject.layout.projectDirectory.file("../scripts/sign-quest-apk.sh"))
+        doNotTrackState("Each APK build must sign and verify with the supplied credentials.")
+    }
+    val request = variant.artifacts.use(signApks)
+        .wiredWithDirectories(SignQuestApks::unsignedApks, SignQuestApks::signedApks)
+        .toTransformMany(SingleArtifact.APK)
+    signApks.configure { transformation.set(request) }
 }
 
 dependencies {

@@ -29,6 +29,24 @@ apt install spirv-tools     # spirv-val。焼いた物の検証に使う。任�
 使うなら `SCHORL_GLSL_COMPILER` / `SCHORL_SPIRV_VAL` で名指しする
 (`glslc` でも焼ける)。
 
+## Quest APK
+
+信頼できるホストで、既存の暗号化資格情報から `SCHORL_APK_KEYSTORE`（キーストアへの絶対パス）、
+`SCHORL_APK_KEY_ALIAS`、`SCHORL_APK_STORE_PASSWORD`、`SCHORL_APK_KEY_PASSWORD` を環境に渡す。
+JDK 17 と Android SDK（`ANDROID_HOME`、Platform 35、Build Tools 35.0.0、
+NDK 27.2.12479018、CMake 3.22.1）、`unzip` が必要。
+
+```bash
+quest-client/gradlew -p quest-client --no-daemon :app:assembleDebug :app:assembleRelease &&
+  scripts/verify-quest-apk.sh quest-client/app/build/outputs/apk/debug/app-debug.apk &&
+  scripts/verify-quest-apk.sh quest-client/app/build/outputs/apk/release/app-release.apk
+```
+
+`assembleDebug` と `assembleRelease` は `dev.minamorl.schorl.quest` を同じ鍵で署名する。
+単一の署名証明書が [`apk-signer.sha256`](quest-client/apk-signer.sha256) と一致した APK を出力する。
+`testDebugUnitTest` は鍵なしで実行できる。PR CI では `scripts/test-quest-apk-signing.sh` が
+同じ検証器を一時鍵で実行する。
+
 ## 走らせる
 
 `schorl` は一本のプログラムである。自分の Wayland ソケットを取り、繋いできた
