@@ -54,6 +54,16 @@ pub mod stdout_log;
 // (`house.effect_boundary.location = injected_at_boundary`)。
 pub mod grab;
 pub mod hands;
+pub mod launcher;
+pub mod native_atlas;
+pub mod native_cockpit;
+pub mod native_discovery;
+pub mod native_encoder;
+pub mod native_input;
+pub mod native_lan;
+pub mod native_mirror;
+pub mod native_output_guard;
+pub mod native_protocol;
 pub mod pixels;
 pub mod probe;
 pub mod session;
