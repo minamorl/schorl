@@ -49,8 +49,10 @@ use schorl::launcher::add_browser_isolation;
 use schorl::native_atlas::WindowAtlas;
 use schorl::native_cockpit::{
     CTL_HELP, CockpitLayout, CockpitPreset, CtlCommand, DEFAULT_MAIN_DISTANCE_M,
-    DEFAULT_MAIN_WIDTH_M, HeadAnchor, MirrorAtlas, MirrorPanelSpec, PanelRole, ResolutionMode,
-    effective_capture_max_size, parse_ctl_command, parse_wxh_dims, slot_uv_rect,
+    DEFAULT_MAIN_WIDTH_M, GrabOrientationAnchor, HeadAnchor, MirrorAtlas, MirrorControllerState,
+    MirrorPanelSpec, PanelRole, ResolutionMode, compute_relative_grab_orientation,
+    effective_capture_max_size, parse_ctl_command, parse_wxh_dims, ray_intersect_panel,
+    slot_uv_rect,
 };
 use schorl::native_discovery::{DEFAULT_DISCOVERY_PORT, LanDiscoveryBeacon};
 use schorl::native_encoder::{
@@ -443,7 +445,8 @@ struct ActiveGrab {
     window_id: WindowId,
     hand: u8,
     distance: f32,
-    offset: Vec3,
+    pos_offset: Option<Vec3>,
+    ori_anchor: Option<GrabOrientationAnchor>,
 }
 
 #[derive(Debug, Clone)]
@@ -1096,36 +1099,7 @@ fn ray_intersect_window(
     win_quat: Quat,
     size_m: [f32; 2],
 ) -> Option<(f32, f32, f32)> {
-    let inv_q = win_quat.conjugate();
-    let lro = inv_q.rotate(origin.sub(win_pos));
-    let lrd = inv_q.rotate(dir);
-    if lrd.z.abs() < 1e-5 {
-        return None;
-    }
-    let t = -lro.z / lrd.z;
-    if t <= 0.02 {
-        return None;
-    }
-    let lx = lro.x + lrd.x * t;
-    let ly = lro.y + lrd.y * t;
-    let hw = size_m[0] * 0.5;
-    let hh = size_m[1] * 0.5;
-    if lx.abs() <= hw && ly.abs() <= hh {
-        let u = (lx / size_m[0] + 0.5).clamp(0.0, 1.0);
-        let v = (0.5 - ly / size_m[1]).clamp(0.0, 1.0);
-        Some((t, u, v))
-    } else {
-        None
-    }
-}
-
-fn normalize_vec3(v: Vec3) -> Vec3 {
-    let len = (v.x * v.x + v.y * v.y + v.z * v.z).sqrt();
-    if len > 1e-6 {
-        Vec3::new(v.x / len, v.y / len, v.z / len)
-    } else {
-        Vec3::new(0.0, 0.0, -1.0)
-    }
+    ray_intersect_panel(origin, dir, win_pos, win_quat, size_m)
 }
 
 fn update_host_input_title(
@@ -1691,14 +1665,6 @@ impl MirrorPanelRuntime {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct MirrorGrab {
-    window_id: u32,
-    hand: u8,
-    distance: f32,
-    offset: Vec3,
-}
-
 fn sync_mirror_topology(
     layout: &CockpitLayout,
     runtimes: &mut Vec<MirrorPanelRuntime>,
@@ -2076,8 +2042,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
     let mut settle_recenter_at: Option<Instant> = None;
     let mut settle_recenter_count: u8 = 0;
 
-    let mut grab: Option<MirrorGrab> = None;
-    let mut prev_buttons: [u8; 2] = [0; 2];
+    let mut controller = MirrorControllerState::new();
 
     let mut client: Option<ConnectedClient> = None;
     let mut presence = MirrorPresence::default();
@@ -2118,7 +2083,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                 if reader.read_line(&mut line).is_ok() {
                     let reply = match parse_ctl_command(&line) {
                         Ok(CtlCommand::Recenter) => {
-                            grab = None;
+                            controller.cancel_grab();
                             settle_recenter_at = None;
                             last_centered_anchor = Some(head_anchor);
                             layout_dirty = true;
@@ -2199,7 +2164,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                             format!("ok max-size={ms:?}\n")
                         }
                         Ok(CtlCommand::Preset(preset)) => {
-                            grab = None;
+                            controller.cancel_grab();
                             layout.apply_preset(preset);
                             if sync_mirror_topology(
                                 &layout,
@@ -2253,6 +2218,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                             if let Some(idx) = layout.find_panel(&target) {
                                 layout.panels[idx].yaw_deg = yaw_deg;
                                 layout.panels[idx].pitch_deg = pitch_deg;
+                                layout.clear_panel_custom_orientation(idx);
                                 layout_dirty = true;
                                 format!(
                                     "ok panel={} yaw={yaw_deg:.1} pitch={pitch_deg:.1}\n",
@@ -2336,9 +2302,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                         },
                         Ok(CtlCommand::RemovePanel(target)) => match layout.remove_panel(&target) {
                             Ok(removed) => {
-                                if grab.is_some_and(|g| g.window_id == removed.window_id) {
-                                    grab = None;
-                                }
+                                controller.cancel_grab_if_window(removed.window_id);
                                 if sync_mirror_topology(
                                     &layout,
                                     &mut runtimes,
@@ -2428,8 +2392,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                     if init_ok {
                         presence.disconnect(Instant::now(), restore_delay);
                         client = Some(connected);
-                        grab = None;
-                        prev_buttons = [0; 2];
+                        controller.reset();
                         layout_dirty = true;
                         needs_keyframe = true;
                         frame_dirty = true;
@@ -2545,7 +2508,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
             client = None;
             head_event = None;
             ctrl_events.clear();
-            grab = None;
+            controller.reset();
             presence.disconnect(Instant::now(), restore_delay);
         }
 
@@ -2563,7 +2526,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
             client = None;
             head_event = None;
             ctrl_events.clear();
-            grab = None;
+            controller.reset();
         }
 
         if !presence.confirmed
@@ -2641,87 +2604,17 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        // 6. Quest controller multi-panel adjustment (B/Y recenter all, Grip+Stick move/resize hit panel)
-        if !ctrl_events.is_empty() {
-            let active_anchor = last_centered_anchor.unwrap_or(head_anchor);
-            let current_poses = layout.compute_world_poses(active_anchor);
-            for ctrl in ctrl_events {
-                let hand_idx = usize::from(ctrl.hand.min(1));
-                let prev = prev_buttons[hand_idx];
-                prev_buttons[hand_idx] = ctrl.buttons;
-
-                let origin = Vec3::new(ctrl.origin[0], ctrl.origin[1], ctrl.origin[2]);
-                let dir = normalize_vec3(Vec3::new(ctrl.dir[0], ctrl.dir[1], ctrl.dir[2]));
-
-                if (ctrl.buttons & BTN_SECONDARY) != 0 && (prev & BTN_SECONDARY) == 0 {
-                    let anchor = if has_head_pose {
-                        head_anchor
-                    } else {
-                        HeadAnchor {
-                            pos: Vec3::new(origin.x, (origin.y + 0.14).clamp(0.85, 2.0), origin.z),
-                            forward_yaw: dir.x.atan2(-dir.z),
-                        }
-                    };
-                    grab = None;
-                    last_centered_anchor = Some(anchor);
-                    layout_dirty = true;
-                }
-
-                let grip_now = (ctrl.buttons & BTN_GRIP) != 0;
-                let grip_prev = (prev & BTN_GRIP) != 0;
-                if let Some(active_grab) = grab.as_mut()
-                    && active_grab.hand == ctrl.hand
-                {
-                    if !grip_now {
-                        grab = None;
-                        layout_dirty = true;
-                    } else if let Some(pidx) = layout
-                        .panels
-                        .iter()
-                        .position(|p| p.window_id == active_grab.window_id)
-                    {
-                        if ctrl.stick[1].abs() > 0.15 {
-                            active_grab.distance =
-                                (active_grab.distance + ctrl.stick[1] * 0.03).clamp(0.55, 5.0);
-                        }
-                        if ctrl.stick[0].abs() > 0.2 {
-                            layout.panels[pidx].width_m = (layout.panels[pidx].width_m
-                                * (1.0 + ctrl.stick[0] * 0.02))
-                                .clamp(0.45, 4.50);
-                        }
-                        let target = Vec3::new(
-                            origin.x + dir.x * active_grab.distance + active_grab.offset.x,
-                            origin.y + dir.y * active_grab.distance + active_grab.offset.y,
-                            origin.z + dir.z * active_grab.distance + active_grab.offset.z,
-                        );
-                        layout.update_panel_from_world_grab(pidx, active_anchor, target);
-                        layout_dirty = true;
-                    }
-                } else if grip_now && !grip_prev && grab.is_none() {
-                    let mut best_hit: Option<(u32, f32, Vec3)> = None;
-                    for &(_, pose) in &current_poses {
-                        if let Some((hit_t, _, _)) =
-                            ray_intersect_window(origin, dir, pose.pos, pose.quat, pose.size_m)
-                            && best_hit.is_none_or(|b| hit_t < b.1)
-                        {
-                            best_hit = Some((pose.window_id, hit_t, pose.pos));
-                        }
-                    }
-                    if let Some((win_id, hit_t, win_pos)) = best_hit {
-                        let hit_pt = Vec3::new(
-                            origin.x + dir.x * hit_t,
-                            origin.y + dir.y * hit_t,
-                            origin.z + dir.z * hit_t,
-                        );
-                        grab = Some(MirrorGrab {
-                            window_id: win_id,
-                            hand: ctrl.hand,
-                            distance: hit_t,
-                            offset: win_pos.sub(hit_pt),
-                        });
-                        layout_dirty = true;
-                    }
-                }
+        // 6. Quest controller multi-panel adjustment (B/Y clear custom orientations + recenter,
+        //    Grip+Wrist+Stick move/rotate/distance/resize hit panel)
+        for ctrl in ctrl_events {
+            if controller.process_controller(
+                &mut layout,
+                &mut last_centered_anchor,
+                head_anchor,
+                has_head_pose,
+                ctrl,
+            ) {
+                layout_dirty = true;
             }
         }
 
@@ -3111,7 +3004,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                 if mapped {
                     flags |= WIN_FLAG_MAPPED;
                 }
-                if grab.is_some_and(|g| g.window_id == pose.window_id) {
+                if controller.active_grab_window_id() == Some(pose.window_id) {
                     flags |= WIN_FLAG_GRABBED;
                 }
                 let uv_rect = if multi_mode {
@@ -4239,34 +4132,44 @@ fn handle_controller(
     compositor: &mut HeadlessSession,
     time_ms: u32,
 ) -> bool {
-    let hand_idx = usize::from(ctrl.hand.min(1));
+    if ctrl.hand > 1 {
+        return false;
+    }
+    let hand_idx = usize::from(ctrl.hand);
     let prev = prev_buttons[hand_idx];
     prev_buttons[hand_idx] = ctrl.buttons;
 
-    let origin = Vec3::new(ctrl.origin[0], ctrl.origin[1], ctrl.origin[2]);
-    let dir = normalize_vec3(Vec3::new(ctrl.dir[0], ctrl.dir[1], ctrl.dir[2]));
-    let ray_moved = last_ctrl_dir[hand_idx].is_none_or(|prev_d| {
-        let dot = prev_d.x * dir.x + prev_d.y * dir.y + prev_d.z * dir.z;
-        dot < 0.99995
-    });
-    last_ctrl_dir[hand_idx] = Some(dir);
+    let tracked_ray = ctrl
+        .tracked_ray()
+        .map(|(o, d)| (Vec3::new(o[0], o[1], o[2]), Vec3::new(d[0], d[1], d[2])));
+    let tracked_quat = ctrl
+        .tracked_aim_quat()
+        .map(|q| Quat::new(q[0], q[1], q[2], q[3]));
 
     let mut changed_layout = false;
 
-    // Secondary button (B/Y) newly pressed: recenter all windows around real head pose
+    // Secondary button (B/Y) newly pressed: clear custom orientations and recenter all windows
+    // around real head pose (works even during controller tracking loss).
     let sec_now = (ctrl.buttons & BTN_SECONDARY) != 0;
     let sec_prev = (prev & BTN_SECONDARY) != 0;
     if sec_now && !sec_prev {
-        let anchor = head_anchor.unwrap_or(HeadAnchor {
-            pos: Vec3::new(origin.x, (origin.y + 0.14).clamp(0.85, 2.0), origin.z),
-            forward_yaw: dir.x.atan2(-dir.z),
+        let anchor = head_anchor.unwrap_or_else(|| {
+            if let Some((origin, dir)) = tracked_ray {
+                HeadAnchor {
+                    pos: Vec3::new(origin.x, (origin.y + 0.14).clamp(0.85, 2.0), origin.z),
+                    forward_yaw: dir.x.atan2(-dir.z),
+                }
+            } else {
+                HeadAnchor::default()
+            }
         });
+        *grab = None;
         *zoom_saved = None;
         recenter_all_windows(anchor, active_ids, windows, compositor);
-        changed_layout = true;
+        return true;
     }
 
-    // Handle active window grab (grip held): move + distance (stick Y) + scale (stick X)
+    // Handle active window grab (grip held): move + relative wrist orientation + distance + scale
     let grip_now = (ctrl.buttons & BTN_GRIP) != 0;
     let grip_prev = (prev & BTN_GRIP) != 0;
 
@@ -4277,35 +4180,80 @@ fn handle_controller(
             *grab = None;
             return true;
         }
-        if ctrl.stick[1].abs() > 0.15 {
-            active.distance = (active.distance + ctrl.stick[1] * 0.028).clamp(0.55, 4.2);
-        }
-        let target = Vec3::new(
-            origin.x + dir.x * active.distance + active.offset.x,
-            origin.y + dir.y * active.distance + active.offset.y,
-            origin.z + dir.z * active.distance + active.offset.z,
-        );
         if let Some(st) = windows.get_mut(&active.window_id) {
-            if ctrl.stick[0].abs() > 0.2 {
-                let aspect = (st.size_m[0] / st.size_m[1].max(0.05)).clamp(0.3, 4.0);
-                let new_h = (st.size_m[1] * (1.0 + ctrl.stick[0] * 0.02)).clamp(0.40, 1.65);
-                st.size_m = [new_h * aspect, new_h];
+            if let Some((origin, dir)) = tracked_ray {
+                if ctrl.stick[0].is_finite() && ctrl.stick[0].abs() > 0.2 {
+                    let sx = ctrl.stick[0].clamp(-1.0, 1.0);
+                    let aspect = (st.size_m[0] / st.size_m[1].max(0.05)).clamp(0.3, 4.0);
+                    let new_h = (st.size_m[1] * (1.0 + sx * 0.02)).clamp(0.40, 1.65);
+                    st.size_m = [new_h * aspect, new_h];
+                }
+                let offset = match active.pos_offset {
+                    Some(off) => {
+                        if ctrl.stick[1].is_finite() && ctrl.stick[1].abs() > 0.15 {
+                            let sy = ctrl.stick[1].clamp(-1.0, 1.0);
+                            active.distance = (active.distance + sy * 0.028).clamp(0.55, 4.2);
+                        }
+                        off
+                    }
+                    None => {
+                        let proj = st.pos.sub(origin).dot(dir).clamp(0.55, 4.2);
+                        active.distance = proj;
+                        let reanchored = st.pos.sub(origin.add(dir.scale(proj)));
+                        active.pos_offset = Some(reanchored);
+                        reanchored
+                    }
+                };
+                st.pos = Vec3::new(
+                    origin.x + dir.x * active.distance + offset.x,
+                    origin.y + dir.y * active.distance + offset.y,
+                    origin.z + dir.z * active.distance + offset.z,
+                );
+                changed_layout = true;
+            } else {
+                active.pos_offset = None;
             }
-            st.pos = target;
-            let eye = head_anchor.map_or(origin, |h| h.pos);
-            let dx = eye.x - target.x;
-            let dz = eye.z - target.z;
-            let face_yaw = dx.atan2(dz);
-            st.quat = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), face_yaw);
-            let _ = compositor
-                .state_mut()
-                .windows_mut()
-                .get_mut(&active.window_id)
-                .map(|w| w.set_plane_pose(PanelPose::world(Pose::new(st.pos, st.quat))));
-            changed_layout = true;
+
+            if let Some(curr_q) = tracked_quat {
+                match active.ori_anchor {
+                    Some(anchor) => {
+                        if let Some(next_q) =
+                            compute_relative_grab_orientation(anchor, curr_q, st.quat)
+                        {
+                            st.quat = next_q;
+                            changed_layout = true;
+                        }
+                    }
+                    None => {
+                        active.ori_anchor = Some(GrabOrientationAnchor {
+                            start_ctrl_quat: curr_q,
+                            start_panel_quat: st.quat,
+                        });
+                    }
+                }
+            } else {
+                active.ori_anchor = None;
+            }
+
+            if changed_layout {
+                let _ = compositor
+                    .state_mut()
+                    .windows_mut()
+                    .get_mut(&active.window_id)
+                    .map(|w| w.set_plane_pose(PanelPose::world(Pose::new(st.pos, st.quat))));
+            }
         }
         return changed_layout;
     }
+
+    let Some((origin, dir)) = tracked_ray else {
+        return changed_layout;
+    };
+    let ray_moved = last_ctrl_dir[hand_idx].is_none_or(|prev_d| {
+        let dot = prev_d.x * dir.x + prev_d.y * dir.y + prev_d.z * dir.z;
+        dot < 0.99995
+    });
+    last_ctrl_dir[hand_idx] = Some(dir);
 
     // Raycast against all windows
     let mut best_hit: Option<(WindowId, f32, f32, f32)> = None;
@@ -4325,23 +4273,24 @@ fn handle_controller(
             && grab.is_none()
             && let Some(st) = windows.get(&hit_id)
         {
-            let hit_pt = Vec3::new(
-                origin.x + dir.x * hit_t,
-                origin.y + dir.y * hit_t,
-                origin.z + dir.z * hit_t,
-            );
+            let hit_pt = origin.add(dir.scale(hit_t));
             *zoom_saved = None;
             *grab = Some(ActiveGrab {
                 window_id: hit_id.clone(),
                 hand: ctrl.hand,
                 distance: hit_t,
-                offset: st.pos.sub(hit_pt),
+                pos_offset: Some(st.pos.sub(hit_pt)),
+                ori_anchor: tracked_quat.map(|q| GrabOrientationAnchor {
+                    start_ctrl_quat: q,
+                    start_panel_quat: st.quat,
+                }),
             });
             return true;
         }
 
         let buttons_changed = ctrl.buttons != prev;
-        let stick_scrolling = ctrl.stick[1].abs() > 0.2 || ctrl.stick[0].abs() > 0.25;
+        let stick_scrolling = (ctrl.stick[1].is_finite() && ctrl.stick[1].abs() > 0.2)
+            || (ctrl.stick[0].is_finite() && ctrl.stick[0].abs() > 0.25);
 
         // Avoid fighting with the physical desktop mouse when controller is resting motionless
         if !host_recently_active || ray_moved || buttons_changed || stick_scrolling {
@@ -4357,13 +4306,13 @@ fn handle_controller(
 
         // Thumbstick scroll when pointing at a window (not gripping)
         if stick_scrolling {
-            let sx = if ctrl.stick[0].abs() > 0.25 {
-                f64::from(ctrl.stick[0]) * 18.0
+            let sx = if ctrl.stick[0].is_finite() && ctrl.stick[0].abs() > 0.25 {
+                f64::from(ctrl.stick[0].clamp(-1.0, 1.0)) * 18.0
             } else {
                 0.0
             };
-            let sy = if ctrl.stick[1].abs() > 0.2 {
-                f64::from(-ctrl.stick[1]) * 24.0
+            let sy = if ctrl.stick[1].is_finite() && ctrl.stick[1].abs() > 0.2 {
+                f64::from(-ctrl.stick[1].clamp(-1.0, 1.0)) * 24.0
             } else {
                 0.0
             };
@@ -4869,5 +4818,191 @@ mod tests {
         let stats = client.take_tx_window_stats();
         assert_eq!(stats.frames_sent, 1);
         assert!(stats.bytes_sent >= 38);
+    }
+
+    #[test]
+    fn standalone_controller_rotates_persists_recenters_and_preserves_clicks_and_other_hand() {
+        use schorl::native_cockpit::{normalize_quat, quat_dot};
+        use schorl::native_protocol::{
+            CTRL_POSE_FLAGS_PRESENT, CTRL_POSE_ORIENTATION_TRACKED, CTRL_POSE_ORIENTATION_VALID,
+            CTRL_POSE_POSITION_TRACKED, CTRL_POSE_POSITION_VALID,
+        };
+        use schorl_core::id::{Id, IdScheme};
+
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let log: Arc<dyn schorl_core::log::LogSink> = Arc::new(StdoutJsonLogSink);
+        let ids = Arc::new(Uuidv7IdGen);
+        let journal = Journal::with_new_trace(Arc::clone(&clock), Arc::clone(&log), ids.as_ref())
+            .expect("journal");
+        let setup = CompositorSetup::new(ids, journal);
+        let mut compositor = HeadlessSession::start(setup).expect("headless compositor");
+
+        let win_id = WindowId::new(Id::new(IdScheme::Uuidv7, "win-rot-1").expect("id"));
+        let active_ids = vec![win_id.clone()];
+        let head = HeadAnchor::default();
+        let (init_pos, init_quat) = arc_pose_around(head, 0, 1.25);
+        let mut windows = HashMap::new();
+        windows.insert(
+            win_id.clone(),
+            WindowVisualState {
+                numeric_id: 1,
+                pos: init_pos,
+                quat: init_quat,
+                size_m: [1.25, 0.78],
+                last_generation: 0,
+                mapped: true,
+            },
+        );
+        let atlas = WindowAtlas::new(640, 360);
+        let mut focused: Option<WindowId> = None;
+        let mut grab: Option<ActiveGrab> = None;
+        let mut zoom_saved: Option<ZoomSavedState> = None;
+        let mut prev_buttons = [0u8; 2];
+        let mut last_dir = [None, None];
+        let flags = CTRL_POSE_FLAGS_PRESENT
+            | CTRL_POSE_ORIENTATION_VALID
+            | CTRL_POSE_POSITION_VALID
+            | CTRL_POSE_ORIENTATION_TRACKED
+            | CTRL_POSE_POSITION_TRACKED;
+        let origin = head.pos;
+
+        // 1. Grab window with right hand and roll 90 deg around -Z (no grab jump!).
+        let q0 = Quat::IDENTITY;
+        let q_roll90 =
+            Quat::from_axis_angle(Vec3::new(0.0, 0.0, -1.0), std::f32::consts::FRAC_PI_2);
+        let pkt = |hand, buttons, pose_flags, dir: [f32; 3], q: Quat| ControllerStatePacket {
+            hand,
+            buttons,
+            pose_flags,
+            origin: [origin.x, origin.y, origin.z],
+            dir,
+            stick: [0.0, 0.0],
+            aim_quat: [q.x, q.y, q.z, q.w],
+        };
+
+        assert!(handle_controller(
+            pkt(1, BTN_GRIP, flags, [0.0, 0.0, -1.0], q0),
+            Some(head),
+            false,
+            &active_ids,
+            &mut windows,
+            &atlas,
+            &mut focused,
+            &mut grab,
+            &mut zoom_saved,
+            &mut prev_buttons,
+            &mut last_dir,
+            &mut compositor,
+            10,
+        ));
+        assert!(grab.is_some());
+        assert_eq!(windows[&win_id].quat, init_quat);
+
+        assert!(handle_controller(
+            pkt(1, BTN_GRIP, flags, [0.0, 0.0, -1.0], q_roll90),
+            Some(head),
+            false,
+            &active_ids,
+            &mut windows,
+            &atlas,
+            &mut focused,
+            &mut grab,
+            &mut zoom_saved,
+            &mut prev_buttons,
+            &mut last_dir,
+            &mut compositor,
+            20,
+        ));
+        let rolled_quat = windows[&win_id].quat;
+        assert!(quat_dot(normalize_quat(rolled_quat).unwrap(), q_roll90).abs() > 0.9999);
+
+        // 2. While right hand holds grab, left hand trigger click still focuses the rotated window!
+        assert!(handle_controller(
+            pkt(0, BTN_TRIGGER, flags, [0.0, 0.0, -1.0], q0),
+            Some(head),
+            false,
+            &active_ids,
+            &mut windows,
+            &atlas,
+            &mut focused,
+            &mut grab,
+            &mut zoom_saved,
+            &mut prev_buttons,
+            &mut last_dir,
+            &mut compositor,
+            30,
+        ));
+        assert_eq!(focused.as_ref(), Some(&win_id));
+        assert_eq!(grab.as_ref().map(|g| g.hand), Some(1));
+
+        // 3. Tracking loss freezes window orientation without drift.
+        assert!(!handle_controller(
+            pkt(
+                1,
+                BTN_GRIP,
+                CTRL_POSE_FLAGS_PRESENT,
+                [1.0, 0.0, 0.0],
+                Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), 1.0),
+            ),
+            Some(head),
+            false,
+            &active_ids,
+            &mut windows,
+            &atlas,
+            &mut focused,
+            &mut grab,
+            &mut zoom_saved,
+            &mut prev_buttons,
+            &mut last_dir,
+            &mut compositor,
+            40,
+        ));
+        assert_eq!(windows[&win_id].quat, rolled_quat);
+
+        // 4. Release persists rolled orientation; ray hit-test works at rotated coordinates.
+        assert!(handle_controller(
+            pkt(1, 0, flags, [0.0, 0.0, -1.0], q_roll90),
+            Some(head),
+            false,
+            &active_ids,
+            &mut windows,
+            &atlas,
+            &mut focused,
+            &mut grab,
+            &mut zoom_saved,
+            &mut prev_buttons,
+            &mut last_dir,
+            &mut compositor,
+            50,
+        ));
+        assert!(grab.is_none());
+        assert_eq!(windows[&win_id].quat, rolled_quat);
+        // Aim at a point +0.50m above center (outside original 0.78m height, INSIDE 1.25m width rolled 90 deg!).
+        let st = &windows[&win_id];
+        let pt_up = Vec3::new(st.pos.x, st.pos.y + 0.50, st.pos.z);
+        let d_up = pt_up.sub(origin);
+        let d_up = d_up.scale(1.0 / d_up.length());
+        assert!(
+            ray_intersect_window(origin, d_up, st.pos, st.quat, st.size_m).is_some(),
+            "ray must hit the 90-deg rolled window along its verticalized width"
+        );
+
+        // 5. B/Y clears custom orientation and recenters.
+        assert!(handle_controller(
+            pkt(1, BTN_SECONDARY, flags, [0.0, 0.0, -1.0], q0),
+            Some(head),
+            false,
+            &active_ids,
+            &mut windows,
+            &atlas,
+            &mut focused,
+            &mut grab,
+            &mut zoom_saved,
+            &mut prev_buttons,
+            &mut last_dir,
+            &mut compositor,
+            60,
+        ));
+        assert!(quat_dot(windows[&win_id].quat, init_quat).abs() > 0.9999);
     }
 }
