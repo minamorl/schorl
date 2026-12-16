@@ -42,8 +42,9 @@ quest-client/gradlew -p quest-client --no-daemon :app:assembleDebug :app:assembl
   scripts/verify-quest-apk.sh quest-client/app/build/outputs/apk/release/app-release.apk
 ```
 
-`assembleDebug` と `assembleRelease` は `dev.minamorl.schorl.quest` を同じ鍵で署名する。
+`assembleDebug` と `assembleRelease` は `dev.minamorl.schorl.quest` を同じ鍵で v2 署名する。
 単一の署名証明書が [`apk-signer.sha256`](quest-client/apk-signer.sha256) と一致した APK を出力する。
+`quest-client/gradlew -p quest-client :app:installDebug` はこの検証済みの debug APK を端末へ入れる。
 `testDebugUnitTest` は鍵なしで実行できる。PR CI では `scripts/test-quest-apk-signing.sh` が
 同じ検証器を一時鍵で実行する。
 

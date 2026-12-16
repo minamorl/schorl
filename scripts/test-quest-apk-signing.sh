@@ -46,7 +46,7 @@ done
 # Exercise the identical commands with an isolated test pin. The production
 # verifier has no flag or environment variable to change its expected signer.
 mkdir "$scratch/scripts" "$scratch/quest-client"
-cp "$root/scripts/"{sign,verify}-quest-apk.sh "$scratch/scripts/"
+cp "$root/scripts/"{sign-quest-apk.sh,verify-quest-apk.sh,QuestApkSigningBlock.java} "$scratch/scripts/"
 keytool -exportcert -alias fixture -keystore "$scratch/fixture.p12" -storepass fixture-password \
     | sha256sum | cut -d ' ' -f 1 > "$scratch/quest-client/apk-signer.sha256"
 
@@ -66,7 +66,7 @@ expect_failure 'APK signer SHA-256 mismatch' bash "$root/scripts/verify-quest-ap
 expect_failure 'APK signature verification failed' \
     bash "$root/scripts/verify-quest-apk.sh" "$scratch/unsigned.apk"
 
-"$tools/apksigner" sign --v4-signing-enabled false \
+"$tools/apksigner" sign --v3-signing-enabled false --v4-signing-enabled false \
     --ks "$scratch/extra.p12" --ks-pass env:SCHORL_APK_STORE_PASSWORD \
     --in "$scratch/unsigned.apk" --out "$scratch/pre-signed.apk"
 expect_failure 'APK signer SHA-256 mismatch' \
@@ -84,17 +84,30 @@ expect_failure 'Unexpected APK package' \
 expect_failure 'APK must have exactly one signer' \
     bash "$scratch/scripts/verify-quest-apk.sh" "$scratch/multiple.apk"
 
-# The current certificate matches the test pin. The v2 signer still uses the old key.
+# A v3 APK is rejected even when its single signer matches the pin.
+"$tools/apksigner" sign --v3-signing-enabled true --v4-signing-enabled false \
+    --ks "$scratch/fixture.p12" --ks-pass env:SCHORL_APK_STORE_PASSWORD \
+    --in "$scratch/unsigned.apk" --out "$scratch/v3.apk"
+expect_failure 'Unexpected APK signing block entry: 0xf05368c0' \
+    bash "$scratch/scripts/verify-quest-apk.sh" "$scratch/v3.apk"
+
+# Both rotation schemes carry a lineage whose current certificate matches the pin.
 "$tools/apksigner" rotate --out "$scratch/lineage" \
     --old-signer --ks "$scratch/extra.p12" --ks-pass env:SCHORL_APK_STORE_PASSWORD \
     --new-signer --ks "$scratch/fixture.p12" --ks-pass env:SCHORL_APK_STORE_PASSWORD
-"$tools/apksigner" sign --lineage "$scratch/lineage" --rotation-min-sdk-version 28 \
-    --v2-signing-enabled true --v4-signing-enabled false \
-    --ks "$scratch/extra.p12" --ks-pass env:SCHORL_APK_STORE_PASSWORD \
-    --next-signer --ks "$scratch/fixture.p12" --ks-pass env:SCHORL_APK_STORE_PASSWORD \
-    --in "$scratch/unsigned.apk" --out "$scratch/rotated.apk"
-expect_failure 'APK signer SHA-256 mismatch' \
-    bash "$scratch/scripts/verify-quest-apk.sh" "$scratch/rotated.apk"
+for rotation_min_sdk in 28 33; do
+    rotated="$scratch/rotated-$rotation_min_sdk.apk"
+    "$tools/apksigner" sign --lineage "$scratch/lineage" --rotation-min-sdk-version "$rotation_min_sdk" \
+        --v2-signing-enabled true --v4-signing-enabled false \
+        --ks "$scratch/extra.p12" --ks-pass env:SCHORL_APK_STORE_PASSWORD \
+        --next-signer --ks "$scratch/fixture.p12" --ks-pass env:SCHORL_APK_STORE_PASSWORD \
+        --in "$scratch/unsigned.apk" --out "$rotated"
+    lineage=$("$tools/apksigner" lineage --in "$rotated" --print-certs)
+    grep -Fx "Signer #2 in lineage certificate SHA-256 digest: $(<"$scratch/quest-client/apk-signer.sha256")" <<<"$lineage"
+    printf 'Checking rotation from API %s\n' "$rotation_min_sdk"
+    expect_failure 'Unexpected APK signing block entry' \
+        bash "$scratch/scripts/verify-quest-apk.sh" "$rotated"
+done
 
 # Modify the signed ZIP central directory while keeping a readable manifest.
 cp "$signed" "$scratch/tampered.apk"

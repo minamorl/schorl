@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ $# != 2 ]]; then
-    echo 'Usage: sign-quest-apk.sh UNSIGNED_APK OUTPUT_APK' >&2
+    echo 'Usage: sign-quest-apk.sh INPUT_APK OUTPUT_APK' >&2
     exit 2
 fi
 
@@ -28,7 +28,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 "$sdk/build-tools/35.0.0/apksigner" sign \
     --ks "$SCHORL_APK_KEYSTORE" --ks-key-alias "$SCHORL_APK_KEY_ALIAS" \
     --ks-pass env:SCHORL_APK_STORE_PASSWORD --key-pass env:SCHORL_APK_KEY_PASSWORD \
-    --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true \
+    --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled false \
     --v4-signing-enabled false --in "$input" --out "$scratch/signed.apk"
 
 env -u SCHORL_APK_KEYSTORE -u SCHORL_APK_KEY_ALIAS \

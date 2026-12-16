@@ -15,44 +15,33 @@ apk=$(realpath -e -- "$1")
 expected=$(<"$root/quest-client/apk-signer.sha256")
 [[ $expected =~ ^[0-9a-f]{64}$ ]] || { echo 'Invalid Schorl APK certificate pin' >&2; exit 1; }
 
-check_signer() {
-    local legacy=$1 report actual
-    shift
-    if ! report=$("$tools/apksigner" verify --verbose --print-certs "$@" "$apk"); then
-        echo 'APK signature verification failed' >&2
-        return 1
-    fi
-    if ! awk -v legacy="$legacy" '
-        /^Number of signers:/ { counts++; one = ($0 == "Number of signers: 1") }
-        / certificate SHA-256 digest:/ {
-            digests++
-            primary = ($0 ~ /^Signer #1 certificate SHA-256 digest: /)
-        }
-        /^Verified using v3\.1 scheme.*: true$/ { unexpected = 1 }
-        /^WARNING:/ {
-            # A verifier capped at API 27 reports the v3 scheme reference in v2 as unknown.
-            if (!(legacy && $0 == "WARNING: APK Signature Scheme v2 signer #1: APK Signature Scheme v2 signer: 0 references unknown APK signature scheme ID: 3")) {
-                unexpected = 1
-            }
-        }
-        END { exit !(counts == 1 && one && digests == 1 && primary && !unexpected) }
-    ' <<<"$report"; then
-        echo 'APK must have exactly one signer and no additional signing certificates' >&2
-        return 1
-    fi
-    actual=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' <<<"$report")
-    if [[ $actual != "$expected" ]]; then
-        printf 'APK signer SHA-256 mismatch (expected %s, got %s)\n' "$expected" "$actual" >&2
-        return 1
-    fi
-}
+if ! report=$("$tools/apksigner" verify -Werr --verbose --print-certs "$apk"); then
+    echo 'APK signature verification failed' >&2
+    exit 1
+fi
 
-check_signer 0 -Werr
-# Android 9+ may skip v2 in favor of v3. Check v2 separately to catch extra
-# signers and to require the same certificate across both platform ranges.
-check_signer 1 --min-sdk-version 24 --max-sdk-version 27
+# apksigner's certificate summary can hide v3 signers and rotation history.
+"${JAVA_HOME:+$JAVA_HOME/bin/}java" --class-path "$tools/lib/apksigner.jar" \
+    "$root/scripts/QuestApkSigningBlock.java" "$apk"
 
-# Neither verification range uses v1 when a v2 block is present.
+if ! awk '
+    /^Number of signers:/ { counts++; one = ($0 == "Number of signers: 1") }
+    / certificate SHA-256 digest:/ {
+        digests++
+        primary = ($0 ~ /^Signer #1 certificate SHA-256 digest: /)
+    }
+    END { exit !(counts == 1 && one && digests == 1 && primary) }
+' <<<"$report"; then
+    echo 'APK must have exactly one signer and no additional signing certificates' >&2
+    exit 1
+fi
+actual=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' <<<"$report")
+if [[ $actual != "$expected" ]]; then
+    printf 'APK signer SHA-256 mismatch (expected %s, got %s)\n' "$expected" "$actual" >&2
+    exit 1
+fi
+
+# v2 verification does not authenticate legacy JAR signers.
 entries=$(unzip -Z1 "$apk")
 if awk 'toupper($0) ~ /^META-INF\/(SIG-[^/]+|[^/]+\.(SF|RSA|DSA|EC))$/ { found = 1 }
         END { exit !found }' <<<"$entries"; then

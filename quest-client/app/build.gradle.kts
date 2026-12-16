@@ -14,7 +14,7 @@ abstract class SignQuestApks @Inject constructor(
     private val files: FileSystemOperations,
 ) : DefaultTask() {
     @get:InputDirectory
-    abstract val unsignedApks: DirectoryProperty
+    abstract val inputApks: DirectoryProperty
 
     @get:OutputDirectory
     abstract val signedApks: DirectoryProperty
@@ -84,9 +84,8 @@ android {
     }
 
     buildTypes {
-        configureEach {
-            signingConfig = null
-        }
+        // AGP registers installDebug only with its debug signing config. Its
+        // input is the final SingleArtifact.APK, after our signing transform.
         release {
             isMinifyEnabled = false
         }
@@ -104,7 +103,7 @@ androidComponents.onVariants { variant ->
         doNotTrackState("Each APK build must sign and verify with the supplied credentials.")
     }
     val request = variant.artifacts.use(signApks)
-        .wiredWithDirectories(SignQuestApks::unsignedApks, SignQuestApks::signedApks)
+        .wiredWithDirectories(SignQuestApks::inputApks, SignQuestApks::signedApks)
         .toTransformMany(SingleArtifact.APK)
     signApks.configure { transformation.set(request) }
 }
