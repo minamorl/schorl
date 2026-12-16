@@ -511,7 +511,7 @@ void renderLoop() {
     jmethodID midOesReady = env->GetMethodID(actCls, "onOesTextureReady", "(I)V");
     jmethodID midPollSt = env->GetMethodID(actCls, "pollSurfaceTextureUpdate", "([F)Z");
     jmethodID midShaderStatus = env->GetMethodID(actCls, "onShaderStatus", "(IZLjava/lang/String;)V");
-    jmethodID midController = env->GetMethodID(actCls, "onControllerState", "(IIFFFFFFFFFFFF)V");
+    jmethodID midController = env->GetMethodID(actCls, "onControllerState", "(IIIFFFFFFFFFFFF)V");
     jmethodID midTelemetry = env->GetMethodID(actCls, "onClientTelemetry", "(FFI)V");
     jmethodID midHeadPose = env->GetMethodID(actCls, "onHeadPose", "(FFFFFFF)V");
     jmethodID midXrAvailability = env->GetMethodID(actCls, "onXrAvailability", "(Z)V");
@@ -857,9 +857,15 @@ void renderLoop() {
     float lastHeadFwd[3] = {0, 0, -1};
     auto tLastCtrl = tStart;
     auto tLastHeadPose = tStart - std::chrono::seconds(5);
-    bool handHasPrev[2] = {false, false};
+    bool handHasPrevPos[2] = {false, false};
+    bool handHasPrevOri[2] = {false, false};
     float handPrevPos[2][3] = {{0, 0, 0}, {0, 0, 0}};
     float handPrevDir[2][3] = {{0, 0, -1}, {0, 0, -1}};
+    float handPrevQuat[2][4] = {{0, 0, 0, 1}, {0, 0, 0, 1}};
+    float handLastValidPos[2][3] = {{0, 0, 0}, {0, 0, 0}};
+    float handLastValidDir[2][3] = {{0, 0, -1}, {0, 0, -1}};
+    float handLastValidQuat[2][4] = {{0, 0, 0, 1}, {0, 0, 0, 1}};
+    int handPrevButtons[2] = {0, 0};
     std::chrono::steady_clock::time_point handLastActive[2] = {
         tStart - std::chrono::seconds(10),
         tStart - std::chrono::seconds(10)
@@ -977,92 +983,193 @@ void renderLoop() {
             syncInfo.activeActionSets = &activeSet;
             if (XR_SUCCEEDED(xrSyncActions(session, &syncInfo))) {
                 auto nowCtrl = std::chrono::steady_clock::now();
-                bool sendNet = std::chrono::duration<double, std::milli>(nowCtrl - tLastCtrl).count() >= 14.0;
+                const bool intervalReady =
+                    std::chrono::duration<double, std::milli>(nowCtrl - tLastCtrl).count() >= 14.0;
                 // Prefer right hand (1), fallback left (0). Auto-hide laser after 2.5s idle on desk.
                 for (int h = 1; h >= 0; --h) {
+                    XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+                    gi.subactionPath = handPaths[h];
+                    XrActionStateFloat stTrig{XR_TYPE_ACTION_STATE_FLOAT};
+                    gi.action = actTrigger;
+                    xrGetActionStateFloat(session, &gi, &stTrig);
+
+                    XrActionStateFloat stGrip{XR_TYPE_ACTION_STATE_FLOAT};
+                    gi.action = actGrip;
+                    xrGetActionStateFloat(session, &gi, &stGrip);
+
+                    XrActionStateVector2f stStick{XR_TYPE_ACTION_STATE_VECTOR2F};
+                    gi.action = actStick;
+                    xrGetActionStateVector2f(session, &gi, &stStick);
+
+                    XrActionStateBoolean stPri{XR_TYPE_ACTION_STATE_BOOLEAN};
+                    gi.action = actPrimary;
+                    xrGetActionStateBoolean(session, &gi, &stPri);
+
+                    XrActionStateBoolean stSec{XR_TYPE_ACTION_STATE_BOOLEAN};
+                    gi.action = actSecondary;
+                    xrGetActionStateBoolean(session, &gi, &stSec);
+
+                    int buttons = 0;
+                    if (stTrig.isActive && stTrig.currentState > 0.55f) buttons |= 1;
+                    if (stGrip.isActive && stGrip.currentState > 0.55f) buttons |= 2;
+                    if (stPri.isActive && stPri.currentState) buttons |= 4;
+                    if (stSec.isActive && stSec.currentState) buttons |= 8;
+
+                    float sx = (stStick.isActive && std::isfinite(stStick.currentState.x)) ? stStick.currentState.x : 0.0f;
+                    float sy = (stStick.isActive && std::isfinite(stStick.currentState.y)) ? stStick.currentState.y : 0.0f;
+
+                    const bool buttonsChanged = (buttons != handPrevButtons[h]);
+                    const bool wasGripping = (handPrevButtons[h] & 2) != 0;
+                    handPrevButtons[h] = buttons;
+
+                    // Per Khronos OpenXR 1.1 xrLocateSpace / XrSpaceLocationFlagBits:
+                    // never read pose.position unless POSITION_VALID_BIT is set, and never
+                    // read pose.orientation unless ORIENTATION_VALID_BIT is set; track
+                    // active sensor tracking via POSITION_TRACKED_BIT / ORIENTATION_TRACKED_BIT.
                     XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
-                    if (XR_SUCCEEDED(xrLocateSpace(aimSpaces[h], appSpace, frameState.predictedDisplayTime, &loc)) &&
-                        (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) &&
-                        (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
-                        float dx, dy, dz;
-                        quat_forward_neg_z(loc.pose.orientation, dx, dy, dz);
+                    const bool located = XR_SUCCEEDED(
+                        xrLocateSpace(aimSpaces[h], appSpace, frameState.predictedDisplayTime, &loc)
+                    );
+                    const XrSpaceLocationFlags locFlags = located ? loc.locationFlags : 0;
+                    const bool rawPosValid = (locFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0;
+                    const bool rawPosTracked = rawPosValid && ((locFlags & XR_SPACE_LOCATION_POSITION_TRACKED_BIT) != 0);
+                    const bool rawOriValid = (locFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0;
+                    const bool rawOriTracked = rawOriValid && ((locFlags & XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT) != 0);
 
-                        XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
-                        gi.subactionPath = handPaths[h];
-                        XrActionStateFloat stTrig{XR_TYPE_ACTION_STATE_FLOAT};
-                        gi.action = actTrigger;
-                        xrGetActionStateFloat(session, &gi, &stTrig);
+                    bool safePosValid = false;
+                    if (rawPosValid &&
+                        std::isfinite(loc.pose.position.x) &&
+                        std::isfinite(loc.pose.position.y) &&
+                        std::isfinite(loc.pose.position.z)) {
+                        handLastValidPos[h][0] = loc.pose.position.x;
+                        handLastValidPos[h][1] = loc.pose.position.y;
+                        handLastValidPos[h][2] = loc.pose.position.z;
+                        safePosValid = true;
+                    }
 
-                        XrActionStateFloat stGrip{XR_TYPE_ACTION_STATE_FLOAT};
-                        gi.action = actGrip;
-                        xrGetActionStateFloat(session, &gi, &stGrip);
-
-                        XrActionStateVector2f stStick{XR_TYPE_ACTION_STATE_VECTOR2F};
-                        gi.action = actStick;
-                        xrGetActionStateVector2f(session, &gi, &stStick);
-
-                        XrActionStateBoolean stPri{XR_TYPE_ACTION_STATE_BOOLEAN};
-                        gi.action = actPrimary;
-                        xrGetActionStateBoolean(session, &gi, &stPri);
-
-                        XrActionStateBoolean stSec{XR_TYPE_ACTION_STATE_BOOLEAN};
-                        gi.action = actSecondary;
-                        xrGetActionStateBoolean(session, &gi, &stSec);
-
-                        int buttons = 0;
-                        if (stTrig.isActive && stTrig.currentState > 0.55f) buttons |= 1;
-                        if (stGrip.isActive && stGrip.currentState > 0.55f) buttons |= 2;
-                        if (stPri.isActive && stPri.currentState) buttons |= 4;
-                        if (stSec.isActive && stSec.currentState) buttons |= 8;
-
-                        float sx = stStick.isActive ? stStick.currentState.x : 0.0f;
-                        float sy = stStick.isActive ? stStick.currentState.y : 0.0f;
-
-                        bool moved = false;
-                        if (handHasPrev[h]) {
-                            float dpx = loc.pose.position.x - handPrevPos[h][0];
-                            float dpy = loc.pose.position.y - handPrevPos[h][1];
-                            float dpz = loc.pose.position.z - handPrevPos[h][2];
-                            float posDeltaSq = dpx * dpx + dpy * dpy + dpz * dpz;
-                            float dirDot = dx * handPrevDir[h][0] + dy * handPrevDir[h][1] + dz * handPrevDir[h][2];
-                            moved = (posDeltaSq > 0.000016f) || (dirDot < 0.9994f);
-                        } else {
-                            handHasPrev[h] = true;
+                    bool safeOriValid = false;
+                    if (rawOriValid &&
+                        std::isfinite(loc.pose.orientation.x) &&
+                        std::isfinite(loc.pose.orientation.y) &&
+                        std::isfinite(loc.pose.orientation.z) &&
+                        std::isfinite(loc.pose.orientation.w)) {
+                        const float qx = loc.pose.orientation.x;
+                        const float qy = loc.pose.orientation.y;
+                        const float qz = loc.pose.orientation.z;
+                        const float qw = loc.pose.orientation.w;
+                        const float qLenSq = qx * qx + qy * qy + qz * qz + qw * qw;
+                        if (qLenSq >= 0.5f && qLenSq <= 1.5f) {
+                            const float invLen = 1.0f / std::sqrt(qLenSq);
+                            const XrQuaternionf unitQ{qx * invLen, qy * invLen, qz * invLen, qw * invLen};
+                            float dx, dy, dz;
+                            quat_forward_neg_z(unitQ, dx, dy, dz);
+                            handLastValidQuat[h][0] = unitQ.x;
+                            handLastValidQuat[h][1] = unitQ.y;
+                            handLastValidQuat[h][2] = unitQ.z;
+                            handLastValidQuat[h][3] = unitQ.w;
+                            handLastValidDir[h][0] = dx;
+                            handLastValidDir[h][1] = dy;
+                            handLastValidDir[h][2] = dz;
+                            safeOriValid = true;
                         }
-                        if (moved || buttons != 0 || std::fabs(sx) > 0.15f || std::fabs(sy) > 0.15f) {
-                            handLastActive[h] = nowCtrl;
-                            handPrevPos[h][0] = loc.pose.position.x;
-                            handPrevPos[h][1] = loc.pose.position.y;
-                            handPrevPos[h][2] = loc.pose.position.z;
+                    }
+
+                    const bool safePosTracked = safePosValid && rawPosTracked;
+                    const bool safeOriTracked = safeOriValid && rawOriTracked;
+
+                    // Bit 7 marks explicit OpenXR 1.1 location flags; bits 0..3 mirror XrSpaceLocationFlagBits.
+                    int poseFlags = 0x80;
+                    if (safeOriValid) poseFlags |= 0x01;
+                    if (safePosValid) poseFlags |= 0x02;
+                    if (safeOriTracked) poseFlags |= 0x04;
+                    if (safePosTracked) poseFlags |= 0x08;
+
+                    const float px = handLastValidPos[h][0];
+                    const float py = handLastValidPos[h][1];
+                    const float pz = handLastValidPos[h][2];
+                    const float dx = handLastValidDir[h][0];
+                    const float dy = handLastValidDir[h][1];
+                    const float dz = handLastValidDir[h][2];
+                    const float qx = handLastValidQuat[h][0];
+                    const float qy = handLastValidQuat[h][1];
+                    const float qz = handLastValidQuat[h][2];
+                    const float qw = handLastValidQuat[h][3];
+
+                    bool moved = false;
+                    if (safePosTracked) {
+                        if (handHasPrevPos[h]) {
+                            const float dpx = px - handPrevPos[h][0];
+                            const float dpy = py - handPrevPos[h][1];
+                            const float dpz = pz - handPrevPos[h][2];
+                            if (dpx * dpx + dpy * dpy + dpz * dpz > 0.000016f) moved = true;
+                        } else {
+                            handHasPrevPos[h] = true;
+                            handPrevPos[h][0] = px;
+                            handPrevPos[h][1] = py;
+                            handPrevPos[h][2] = pz;
+                        }
+                    }
+                    if (safeOriTracked) {
+                        if (handHasPrevOri[h]) {
+                            const float dirDot = dx * handPrevDir[h][0] + dy * handPrevDir[h][1] + dz * handPrevDir[h][2];
+                            const float quatDot = std::fabs(
+                                qx * handPrevQuat[h][0] +
+                                qy * handPrevQuat[h][1] +
+                                qz * handPrevQuat[h][2] +
+                                qw * handPrevQuat[h][3]
+                            );
+                            if (dirDot < 0.9994f || quatDot < 0.9997f) moved = true;
+                        } else {
+                            handHasPrevOri[h] = true;
                             handPrevDir[h][0] = dx;
                             handPrevDir[h][1] = dy;
                             handPrevDir[h][2] = dz;
-                        }
-
-                        const double idleSec = std::chrono::duration<double>(nowCtrl - handLastActive[h]).count();
-                        const bool activeHand = (idleSec < 2.5);
-                        if (activeHand && !ptrActive) {
-                            ptrOrigin[0] = loc.pose.position.x;
-                            ptrOrigin[1] = loc.pose.position.y;
-                            ptrOrigin[2] = loc.pose.position.z;
-                            ptrDir[0] = dx; ptrDir[1] = dy; ptrDir[2] = dz;
-                            ptrActive = 1;
-                        }
-
-                        if (sendNet && activeHand) {
-                            env->CallVoidMethod(
-                                g_activity, midController,
-                                h, buttons,
-                                loc.pose.position.x, loc.pose.position.y, loc.pose.position.z,
-                                dx, dy, dz,
-                                sx, sy,
-                                loc.pose.orientation.x, loc.pose.orientation.y,
-                                loc.pose.orientation.z, loc.pose.orientation.w
-                            );
+                            handPrevQuat[h][0] = qx;
+                            handPrevQuat[h][1] = qy;
+                            handPrevQuat[h][2] = qz;
+                            handPrevQuat[h][3] = qw;
                         }
                     }
+                    if (moved || buttons != 0 || buttonsChanged || std::fabs(sx) > 0.15f || std::fabs(sy) > 0.15f) {
+                        handLastActive[h] = nowCtrl;
+                        if (safePosTracked) {
+                            handPrevPos[h][0] = px;
+                            handPrevPos[h][1] = py;
+                            handPrevPos[h][2] = pz;
+                        }
+                        if (safeOriTracked) {
+                            handPrevDir[h][0] = dx;
+                            handPrevDir[h][1] = dy;
+                            handPrevDir[h][2] = dz;
+                            handPrevQuat[h][0] = qx;
+                            handPrevQuat[h][1] = qy;
+                            handPrevQuat[h][2] = qz;
+                            handPrevQuat[h][3] = qw;
+                        }
+                    }
+
+                    const double idleSec = std::chrono::duration<double>(nowCtrl - handLastActive[h]).count();
+                    const bool activeHand = (idleSec < 2.5);
+                    if (activeHand && !ptrActive && safePosTracked && safeOriTracked) {
+                        ptrOrigin[0] = px;
+                        ptrOrigin[1] = py;
+                        ptrOrigin[2] = pz;
+                        ptrDir[0] = dx; ptrDir[1] = dy; ptrDir[2] = dz;
+                        ptrActive = 1;
+                    }
+
+                    if ((buttonsChanged || intervalReady) && (activeHand || buttonsChanged || wasGripping)) {
+                        env->CallVoidMethod(
+                            g_activity, midController,
+                            h, buttons, poseFlags,
+                            px, py, pz,
+                            dx, dy, dz,
+                            sx, sy,
+                            qx, qy, qz, qw
+                        );
+                    }
                 }
-                if (sendNet) tLastCtrl = nowCtrl;
+                if (intervalReady) tLastCtrl = nowCtrl;
             }
         }
 
