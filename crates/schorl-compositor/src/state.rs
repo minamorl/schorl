@@ -209,8 +209,8 @@ impl SchorlCompositor {
         let data_device_state = DataDeviceState::new::<Self>(display);
         let text_input = TextInputBridge::new(display);
         let mut dmabuf_state = DmabufState::new();
-        let dmabuf_global = advertise_dmabuf
-            .then(|| dmabuf_state.create_global::<Self>(display, dmabuf_formats));
+        let dmabuf_global =
+            advertise_dmabuf.then(|| dmabuf_state.create_global::<Self>(display, dmabuf_formats));
 
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(display, seat_name);
@@ -311,7 +311,12 @@ impl SchorlCompositor {
     }
 
     /// 指定ウィンドウへ `xdg_toplevel` の新しい画素サイズを要求する。
-    pub fn resize_window(&mut self, window: &WindowId, width_px: i32, height_px: i32) -> Result<()> {
+    pub fn resize_window(
+        &mut self,
+        window: &WindowId,
+        width_px: i32,
+        height_px: i32,
+    ) -> Result<()> {
         let tracked = self.windows.get(window).ok_or_else(|| {
             Error::new(
                 ErrorCode::InvalidArgument,
@@ -334,7 +339,11 @@ impl SchorlCompositor {
 
         let tracked = self.windows.get(window)?;
         with_states(tracked.handle().wl_surface(), |states| {
-            let guard = states.data_map.get::<XdgToplevelSurfaceData>()?.lock().ok()?;
+            let guard = states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()?
+                .lock()
+                .ok()?;
             guard
                 .title
                 .as_deref()

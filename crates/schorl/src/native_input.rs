@@ -30,7 +30,9 @@ use winit::keyboard::ModifiersState;
 use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
 use winit::platform::scancode::PhysicalKeyExtScancode;
 use winit::platform::wayland::WindowAttributesExtWayland as _;
-use winit::raw_window_handle::{HasDisplayHandle as _, HasWindowHandle as _, RawDisplayHandle, RawWindowHandle};
+use winit::raw_window_handle::{
+    HasDisplayHandle as _, HasWindowHandle as _, RawDisplayHandle, RawWindowHandle,
+};
 use winit::window::{Window, WindowId};
 
 /// Input event captured from the physical Linux host keyboard/mouse/IME window.
@@ -431,7 +433,11 @@ impl WaylandShmPresenter {
         let dir = std::env::var_os("XDG_RUNTIME_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
-        let path = dir.join(format!("schorl-native-input-{}-{}", std::process::id(), self.seq));
+        let path = dir.join(format!(
+            "schorl-native-input-{}-{}",
+            std::process::id(),
+            self.seq
+        ));
         let mut file = File::options()
             .create(true)
             .read(true)
@@ -443,9 +449,7 @@ impl WaylandShmPresenter {
         file.flush()?;
 
         let qh = self.queue.handle();
-        let pool = self
-            .shm
-            .create_pool(file.as_fd(), byte_len as i32, &qh, ());
+        let pool = self.shm.create_pool(file.as_fd(), byte_len as i32, &qh, ());
         let buffer = pool.create_buffer(
             0,
             w as i32,

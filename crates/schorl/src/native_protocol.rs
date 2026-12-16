@@ -154,7 +154,12 @@ pub enum ClientMessage {
 }
 
 /// Write a framed `SCNL` packet to `writer`.
-pub fn write_packet(writer: &mut impl Write, msg_type: u8, flags: u8, payload: &[u8]) -> io::Result<()> {
+pub fn write_packet(
+    writer: &mut impl Write,
+    msg_type: u8,
+    flags: u8,
+    payload: &[u8],
+) -> io::Result<()> {
     let len = u32::try_from(payload.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "payload exceeds u32"))?;
     let mut header = [0u8; 12];
@@ -218,7 +223,11 @@ pub fn write_scene_layout(writer: &mut impl Write, windows: &[SceneWindowEntry])
 }
 
 /// Encode and write a `0x03 SHADER_SOURCE` packet.
-pub fn write_shader_source(writer: &mut impl Write, shader_id: u32, glsl_source: &str) -> io::Result<()> {
+pub fn write_shader_source(
+    writer: &mut impl Write,
+    shader_id: u32,
+    glsl_source: &str,
+) -> io::Result<()> {
     let bytes = glsl_source.as_bytes();
     let mut payload = Vec::with_capacity(8 + bytes.len());
     payload.extend_from_slice(&shader_id.to_be_bytes());
@@ -282,8 +291,16 @@ pub fn read_client_message(reader: &mut impl Read) -> io::Result<Option<ClientMe
             Ok(Some(ClientMessage::Controller(ControllerStatePacket {
                 hand: payload[0],
                 buttons: payload[1],
-                origin: [f32_at(&payload, 4), f32_at(&payload, 8), f32_at(&payload, 12)],
-                dir: [f32_at(&payload, 16), f32_at(&payload, 20), f32_at(&payload, 24)],
+                origin: [
+                    f32_at(&payload, 4),
+                    f32_at(&payload, 8),
+                    f32_at(&payload, 12),
+                ],
+                dir: [
+                    f32_at(&payload, 16),
+                    f32_at(&payload, 20),
+                    f32_at(&payload, 24),
+                ],
                 stick: [f32_at(&payload, 28), f32_at(&payload, 32)],
                 aim_quat: [
                     f32_at(&payload, 36),
@@ -333,7 +350,11 @@ pub fn read_client_message(reader: &mut impl Read) -> io::Result<Option<ClientMe
                 ));
             }
             Ok(Some(ClientMessage::HeadPose(HeadPosePacket {
-                pos: [f32_at(&payload, 0), f32_at(&payload, 4), f32_at(&payload, 8)],
+                pos: [
+                    f32_at(&payload, 0),
+                    f32_at(&payload, 4),
+                    f32_at(&payload, 8),
+                ],
                 quat: [
                     f32_at(&payload, 12),
                     f32_at(&payload, 16),
@@ -387,8 +408,14 @@ mod tests {
         assert_eq!(sbuf.len(), 12 + 8 + 13);
 
         let mut cbuf = Vec::new();
-        write_host_cursor(&mut cbuf, 2, 0.25, 0.75, CURSOR_FLAG_ACTIVE | CURSOR_FLAG_PRESSED)
-            .expect("write cursor");
+        write_host_cursor(
+            &mut cbuf,
+            2,
+            0.25,
+            0.75,
+            CURSOR_FLAG_ACTIVE | CURSOR_FLAG_PRESSED,
+        )
+        .expect("write cursor");
         assert_eq!(&cbuf[0..4], b"SCNL");
         assert_eq!(cbuf[4], MSG_HOST_CURSOR);
         assert_eq!(cbuf.len(), 12 + 16);
@@ -401,13 +428,17 @@ mod tests {
         p.push(1); // right hand
         p.push(BTN_TRIGGER | BTN_GRIP);
         p.extend_from_slice(&0u16.to_be_bytes());
-        for v in [0.2f32, 1.2, -0.3, 0.0, 0.0, -1.0, 0.5, -0.5, 0.0, 0.0, 0.0, 1.0] {
+        for v in [
+            0.2f32, 1.2, -0.3, 0.0, 0.0, -1.0, 0.5, -0.5, 0.0, 0.0, 0.0, 1.0,
+        ] {
             p.extend_from_slice(&v.to_be_bytes());
         }
         write_packet(&mut wire, MSG_CONTROLLER_STATE, 0, &p).expect("encode");
 
         let mut cursor = Cursor::new(wire);
-        let msg = read_client_message(&mut cursor).expect("read").expect("some");
+        let msg = read_client_message(&mut cursor)
+            .expect("read")
+            .expect("some");
         match msg {
             ClientMessage::Controller(c) => {
                 assert_eq!(c.hand, 1);
@@ -426,7 +457,9 @@ mod tests {
         }
         write_packet(&mut head_wire, MSG_HEAD_POSE, 0, &hp).expect("encode head");
         let mut hcursor = Cursor::new(head_wire);
-        let hmsg = read_client_message(&mut hcursor).expect("read head").expect("some");
+        let hmsg = read_client_message(&mut hcursor)
+            .expect("read head")
+            .expect("some");
         match hmsg {
             ClientMessage::HeadPose(h) => {
                 assert!((h.pos[1] - 1.35).abs() < 1e-6);

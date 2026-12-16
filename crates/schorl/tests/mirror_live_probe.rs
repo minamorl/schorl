@@ -103,10 +103,7 @@ fn live_hdmi_mirror_cursor_and_x264_benchmark() {
     // Measure cursor movement wakeup + real baked cursor pixel change!
     let orig_pos = hypr_cursor_pos().expect("hyprctl cursorpos");
     // Ensure we test inside HDMI-A-1 logical area (0..3072, 0..1728) at scale 1.25
-    let test_p1 = (
-        orig_pos.0.clamp(200, 2600),
-        orig_pos.1.clamp(200, 1400),
-    );
+    let test_p1 = (orig_pos.0.clamp(200, 2600), orig_pos.1.clamp(200, 1400));
     let test_p2 = (test_p1.0 + 160, test_p1.1 + 100);
     // Physical pixel coords for scale=1.25
     let px1 = ((test_p1.0 as f32) * 1.25).round() as i32;
@@ -136,9 +133,7 @@ fn live_hdmi_mirror_cursor_and_x264_benchmark() {
     // Restore original cursor position immediately!
     hypr_move_cursor(orig_pos.0, orig_pos.1);
 
-    eprintln!(
-        "[probe] cursor move {test_p1:?}->{test_p2:?}: wakeup={wakeup_ms:.2}ms frame={f2:?}"
-    );
+    eprintln!("[probe] cursor move {test_p1:?}->{test_p2:?}: wakeup={wakeup_ms:.2}ms frame={f2:?}");
     eprintln!(
         "[probe] patch@p1({px1},{py1}) before={before_p1:?} after={after_p1:?} changed={}",
         before_p1 != after_p1
@@ -164,7 +159,10 @@ fn live_hdmi_mirror_cursor_and_x264_benchmark() {
         bytes_total / 10
     );
 
-    assert!(f2.is_some(), "ext-image-copy did not wake up on cursor motion!");
+    assert!(
+        f2.is_some(),
+        "ext-image-copy did not wake up on cursor motion!"
+    );
     assert!(
         before_p1 != after_p1 || before_p2 != after_p2,
         "cursor pixels did not change between p1 and p2!"
@@ -248,8 +246,17 @@ fn live_service_cursor_sweep_reaches_quest3() {
         gen_before,
         gen_after
     );
-    assert!(cap_fps >= 12.0, "host capture FPS too low during sweep: {cap_fps}");
-    assert!(enc_fps >= 12.0, "host encode FPS too low during sweep: {enc_fps}");
+    assert!(
+        cap_fps >= 12.0,
+        "host capture FPS too low during sweep: {cap_fps}"
+    );
+    assert!(
+        enc_fps >= 12.0,
+        "host encode FPS too low during sweep: {enc_fps}"
+    );
     assert!(disp_fps >= 80.0, "Quest 3 display FPS too low: {disp_fps}");
-    assert!(dec_fps >= 10.0, "Quest 3 decode FPS too low during sweep: {dec_fps}");
+    assert!(
+        dec_fps >= 10.0,
+        "Quest 3 decode FPS too low during sweep: {dec_fps}"
+    );
 }

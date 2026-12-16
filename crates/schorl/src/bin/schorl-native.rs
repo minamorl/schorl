@@ -2,7 +2,7 @@
 //! multi-panel Hyprland cockpit host.
 //!
 //! Supports two modes over one unified `SCNL` v1 TCP protocol (`adb reverse`
-//! USB wired OR Wi-Fi LAN with UDP auto-discovery):
+//! USB wired or mutually authenticated LAN TLS with scoped UDP discovery):
 //! 1. **Mirror / Multi-Panel Cockpit Mode** (`--mirror-output` / `--mirror-panel`):
 //!    Captures one or more live Hyprland outputs (`HDMI-A-1`, `SCHORL-MAIN`,
 //!    `SCHORL-SIDE`, `SCHORL-BOTTOM`, ...) via `ext-image-copy-capture-v1`
@@ -16,7 +16,7 @@
 //!
 //! # Usage
 //! ```text
-//! schorl-native [--bind 0.0.0.0:27189] [--shader shaders/pure_black_desktop.frag]
+//! schorl-native [--bind 127.0.0.1:27189] [--lan-interface IFACE]
 //!               [--encoder auto|vaapi|x264] [--qp 16] [--max-bitrate-mbps 40]
 //!               [--atlas 3840x2160] [--mirror-output HDMI-A-1]
 //!               [--mirror-panel OUTPUT[:ROLE][:WxH]]...
@@ -30,9 +30,12 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::net::SocketAddr;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::{SocketAddr as UnixSocketAddr, UnixDatagram, UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitCode};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -41,6 +44,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use schorl::StdoutJsonLogSink;
 use schorl::launcher::add_browser_isolation;
 use schorl::native_atlas::WindowAtlas;
 use schorl::native_cockpit::{
@@ -48,14 +52,13 @@ use schorl::native_cockpit::{
     DEFAULT_MAIN_WIDTH_M, HeadAnchor, MirrorAtlas, MirrorPanelSpec, PanelRole, ResolutionMode,
     effective_capture_max_size, parse_ctl_command, parse_wxh_dims, slot_uv_rect,
 };
-use schorl::native_discovery::{
-    DEFAULT_DISCOVERY_PORT, LanDiscoveryBeacon, should_advertise_lan,
-};
+use schorl::native_discovery::{DEFAULT_DISCOVERY_PORT, LanDiscoveryBeacon};
 use schorl::native_encoder::{
     DEFAULT_GOP_FRAMES, DEFAULT_QUALITY_QP, DEFAULT_WIFI_MAX_BITRATE_MBPS, EncoderBackend,
     EncoderOptions, NativeH264Encoder, is_touchdeck_vcn_active,
 };
 use schorl::native_input::{NativeHostInput, NativeHostInputEvent};
+use schorl::native_lan::{NativeListener, NativeStream};
 use schorl::native_mirror::MirrorOutputCapture;
 use schorl::native_protocol::{
     BTN_GRIP, BTN_PRIMARY, BTN_SECONDARY, BTN_TRIGGER, CURSOR_FLAG_ACTIVE, CURSOR_FLAG_PRESSED,
@@ -64,11 +67,12 @@ use schorl::native_protocol::{
     write_scene_layout, write_shader_source, write_video_frame,
 };
 use schorl::pixels::{ClientBuffer, relay};
-use schorl::StdoutJsonLogSink;
 use schorl_compositor::driver::HeadlessSession;
 use schorl_compositor::journal::{Journal, Uuidv7IdGen};
 use schorl_compositor::state::CompositorSetup;
 use schorl_compositor::window::WindowId;
+use schorl_core::id::TraceId;
+use schorl_core::log::{Level, LogRecord};
 use schorl_core::time::{Clock, SystemClock};
 use schorl_input::{ButtonState, PointerButton};
 use schorl_panel::cursor::PixelPoint;
@@ -94,6 +98,9 @@ fn default_ctl_sock_path() -> PathBuf {
 #[derive(Debug)]
 struct Config {
     bind: String,
+    lan_interface: Option<String>,
+    check_lan_config: bool,
+    output_guard: bool,
     shader_path: Option<PathBuf>,
     encoder: Option<EncoderBackend>,
     qp: u8,
@@ -117,13 +124,17 @@ struct Config {
     ctl_cmd: Option<String>,
     discovery_port: Option<u16>,
     on_disconnect_cmd: Option<String>,
+    on_reconnect_cmd: Option<String>,
     disconnect_restore_secs: u64,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            bind: format!("0.0.0.0:{DEFAULT_PORT}"),
+            bind: format!("127.0.0.1:{DEFAULT_PORT}"),
+            lan_interface: None,
+            check_lan_config: false,
+            output_guard: false,
             shader_path: None,
             encoder: None,
             qp: DEFAULT_QUALITY_QP,
@@ -145,6 +156,7 @@ impl Default for Config {
             ctl_cmd: None,
             discovery_port: Some(DEFAULT_DISCOVERY_PORT),
             on_disconnect_cmd: None,
+            on_reconnect_cmd: None,
             disconnect_restore_secs: DEFAULT_DISCONNECT_RESTORE_SECS,
         }
     }
@@ -155,7 +167,7 @@ impl Config {
         match self.max_bitrate_mbps {
             Some(explicit) => explicit,
             None => {
-                if should_advertise_lan(&self.bind) {
+                if self.lan_interface.is_some() {
                     Some(DEFAULT_WIFI_MAX_BITRATE_MBPS)
                 } else {
                     None
@@ -180,6 +192,17 @@ where
             "--bind" => {
                 cfg.bind = args.next().ok_or("--bind requires host:port")?;
             }
+            "--lan-interface" => {
+                let interface = args
+                    .next()
+                    .ok_or("--lan-interface requires an interface name")?;
+                if interface.is_empty() || interface.starts_with('-') {
+                    return Err("--lan-interface requires an interface name".into());
+                }
+                cfg.lan_interface = Some(interface);
+            }
+            "--check-lan-config" => cfg.check_lan_config = true,
+            "--output-guard" => cfg.output_guard = true,
             "--shader" => {
                 cfg.shader_path = Some(PathBuf::from(
                     args.next().ok_or("--shader requires a .frag file path")?,
@@ -192,9 +215,7 @@ where
                     "vaapi" => Some(EncoderBackend::Vaapi),
                     "x264" | "libx264" => Some(EncoderBackend::Libx264),
                     other => {
-                        return Err(format!(
-                            "unknown --encoder '{other}' (use auto|vaapi|x264)"
-                        ));
+                        return Err(format!("unknown --encoder '{other}' (use auto|vaapi|x264)"));
                     }
                 };
             }
@@ -252,9 +273,9 @@ where
                 cfg.mirror_panels.push(MirrorPanelSpec::parse(&raw)?);
             }
             "--cockpit-preset" => {
-                let val = args
-                    .next()
-                    .ok_or("--cockpit-preset requires cockpit-right|cockpit-left|dual-side|single")?;
+                let val = args.next().ok_or(
+                    "--cockpit-preset requires cockpit-right|cockpit-left|dual-side|single",
+                )?;
                 cfg.cockpit_preset = Some(CockpitPreset::parse(&val)?);
             }
             "--resolution-mode" => {
@@ -264,7 +285,9 @@ where
                 cfg.resolution_mode = ResolutionMode::parse(&val)?;
             }
             "--panel-width" => {
-                let val = args.next().ok_or("--panel-width requires meters (e.g. 2.35)")?;
+                let val = args
+                    .next()
+                    .ok_or("--panel-width requires meters (e.g. 2.35)")?;
                 cfg.panel_width_m = val
                     .parse::<f32>()
                     .map_err(|_| "invalid --panel-width value")?
@@ -289,9 +312,7 @@ where
             }
             "--discovery-port" => {
                 let val = args.next().ok_or("--discovery-port requires a UDP port")?;
-                let port: u16 = val
-                    .parse()
-                    .map_err(|_| "invalid --discovery-port value")?;
+                let port: u16 = val.parse().map_err(|_| "invalid --discovery-port value")?;
                 cfg.discovery_port = if port == 0 { None } else { Some(port) };
             }
             "--no-discovery" => {
@@ -301,6 +322,12 @@ where
                 cfg.on_disconnect_cmd = Some(
                     args.next()
                         .ok_or("--on-disconnect-cmd requires a shell command")?,
+                );
+            }
+            "--on-reconnect-cmd" => {
+                cfg.on_reconnect_cmd = Some(
+                    args.next()
+                        .ok_or("--on-reconnect-cmd requires a shell command")?,
                 );
             }
             "--disconnect-restore-secs" => {
@@ -341,16 +368,18 @@ where
             }
             "-h" | "--help" => {
                 return Err(format!(
-                    "Usage: schorl-native [--bind 0.0.0.0:27189] [--shader world.frag] \
+                    "Usage: schorl-native [--bind 127.0.0.1:27189] [--lan-interface IFACE] [--shader world.frag] \
                      [--encoder auto|vaapi|x264] [--qp 16] [--max-bitrate-mbps 40] [--gop 60] \
                      [--mirror-output HDMI-A-1|auto] [--mirror-panel OUTPUT[:ROLE][:WxH]] \
                      [--cockpit-preset cockpit-right|cockpit-left|dual-side|single] \
                      [--resolution-mode balanced|main-priority] \
                      [--panel-width 2.35] [--panel-distance 1.45] [--max-size WxH|native] \
                      [--discovery-port 27190 | --no-discovery] \
-                     [--on-disconnect-cmd CMD] [--disconnect-restore-secs 15] \
+                     [--on-disconnect-cmd CMD] [--on-reconnect-cmd CMD] [--disconnect-restore-secs 15] \
                      [--ctl-sock PATH] [--ctl <{CTL_HELP}>] \
-                     [--atlas 3840x2160] [--window-size 1600x1000] [--exec 'foot'] [-- cmd args...]"
+                     [--atlas 3840x2160] [--window-size 1600x1000] [--exec 'foot'] [-- cmd args...]\n\
+                     LAN requires the interface IPv4 address in --bind and PEM paths in \
+                     SCHORL_TLS_CERT, SCHORL_TLS_KEY and SCHORL_TLS_CLIENT_CA."
                 ));
             }
             other => {
@@ -397,22 +426,48 @@ struct ZoomSavedState {
 }
 
 struct ConnectedClient {
-    writer: TcpStream,
+    writer: NativeStream,
     rx: Receiver<io::Result<Option<ClientMessage>>>,
+    reader_closed: Arc<AtomicBool>,
 }
 
-fn spawn_reader_thread(mut stream: TcpStream) -> Receiver<io::Result<Option<ClientMessage>>> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        loop {
-            let res = read_client_message(&mut stream);
-            let done = matches!(&res, Ok(None) | Err(_));
-            if tx.send(res).is_err() || done {
-                break;
+impl ConnectedClient {
+    fn new(writer: NativeStream, mut reader: NativeStream) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let reader_closed = Arc::new(AtomicBool::new(false));
+        let closed = Arc::clone(&reader_closed);
+        thread::spawn(move || {
+            loop {
+                let result = read_client_message(&mut reader);
+                let ended = matches!(&result, Ok(None) | Err(_));
+                if ended {
+                    closed.store(true, Ordering::Release);
+                }
+                if tx.send(result).is_err() || ended {
+                    break;
+                }
             }
+        });
+        Self {
+            writer,
+            rx,
+            reader_closed,
         }
-    });
-    rx
+    }
+
+    fn reader_ended(&self) -> bool {
+        self.reader_closed.load(Ordering::Acquire)
+    }
+
+    fn confirm_activation(&self, activate: impl FnOnce() -> bool) -> bool {
+        !self.reader_ended() && activate() && !self.reader_ended()
+    }
+}
+
+impl Drop for ConnectedClient {
+    fn drop(&mut self) {
+        self.writer.shutdown();
+    }
 }
 
 fn start_encoder(cfg: &Config, w: u32, h: u32) -> io::Result<NativeH264Encoder> {
@@ -453,9 +508,7 @@ fn start_encoder(cfg: &Config, w: u32, h: u32) -> io::Result<NativeH264Encoder> 
                 return Ok(enc);
             }
             Err(e) => {
-                eprintln!(
-                    "[schorl-native] h264_vaapi spawn failed ({e}); falling back to libx264"
-                );
+                eprintln!("[schorl-native] h264_vaapi spawn failed ({e}); falling back to libx264");
             }
         }
     }
@@ -544,10 +597,9 @@ fn recenter_all_windows(
 ) -> Option<WindowId> {
     let mut ordered: Vec<WindowId> = active_ids.to_vec();
     ordered.sort_by_key(|id| {
-        let is_launcher = compositor
-            .state()
-            .window_title(id)
-            .is_some_and(|t| t.to_ascii_lowercase().contains("schorl launcher") || t == "schorl-launcher");
+        let is_launcher = compositor.state().window_title(id).is_some_and(|t| {
+            t.to_ascii_lowercase().contains("schorl launcher") || t == "schorl-launcher"
+        });
         usize::from(is_launcher)
     });
 
@@ -695,6 +747,42 @@ fn main() -> ExitCode {
         }
     };
 
+    if cfg.output_guard {
+        return match schorl::native_output_guard::serve(&cfg.ctl_sock, notify_ready) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                let record = LogRecord::new(
+                    SystemClock.now_utc(),
+                    Level::Error,
+                    TraceId::unattributed(),
+                    format!("Output ownership watch ended: {error}"),
+                );
+                eprintln!("{}", record.to_line());
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if cfg.check_lan_config {
+        let result = cfg
+            .lan_interface
+            .as_deref()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--check-lan-config requires --lan-interface",
+                )
+            })
+            .and_then(|interface| NativeListener::check_lan_config(&cfg.bind, interface));
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("[schorl-native] LAN configuration check failed: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     if let Some(cmd) = cfg.ctl_cmd.as_deref() {
         return match send_ctl_command(&cfg.ctl_sock, cmd) {
             Ok(reply) => {
@@ -702,7 +790,10 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("[schorl-native] ctl failed ({}): {e}", cfg.ctl_sock.display());
+                eprintln!(
+                    "[schorl-native] ctl failed ({}): {e}",
+                    cfg.ctl_sock.display()
+                );
                 ExitCode::FAILURE
             }
         };
@@ -979,16 +1070,14 @@ fn sync_mirror_topology(
                 .iter()
                 .position(|&ei| ei == idx)
                 .unwrap_or(0);
-            let budget = mirror_atlas
-                .budgets()
-                .get(slot_pos)
-                .copied()
-                .unwrap_or(schorl::native_cockpit::AtlasCellBudget {
+            let budget = mirror_atlas.budgets().get(slot_pos).copied().unwrap_or(
+                schorl::native_cockpit::AtlasCellBudget {
                     dst_x: 0,
                     dst_y: 0,
                     max_w: mirror_atlas.width(),
                     max_h: mirror_atlas.height(),
-                });
+                },
+            );
             effective_capture_max_size(budget, panel.role, enabled_count, panel.max_size_override)
         } else {
             panel.max_size_override
@@ -1022,22 +1111,104 @@ fn sync_mirror_topology(
     atlas_changed || restarted_any
 }
 
-fn run_disconnect_restore_hook(cmd: &str) {
-    eprintln!("[schorl-native] Quest 3 disconnected past grace window -> running restore hook: {cmd}");
+fn run_cockpit_hook(cmd: &str, action: &str) -> bool {
     match Command::new("sh").args(["-c", cmd]).status() {
         Ok(st) if st.success() => {
-            eprintln!("[schorl-native] disconnect restore hook completed cleanly");
+            eprintln!("[schorl-native] {action} hook completed cleanly");
+            true
         }
         Ok(st) => {
-            eprintln!("[schorl-native] disconnect restore hook exited with {st}");
+            eprintln!("[schorl-native] {action} hook exited with {st}");
+            false
         }
         Err(e) => {
-            eprintln!("[schorl-native] disconnect restore hook failed to launch: {e}");
+            eprintln!("[schorl-native] {action} hook failed to launch: {e}");
+            false
         }
     }
 }
 
+#[derive(Default)]
+struct RestoreRetry {
+    due: Option<Instant>,
+    failures: u32,
+}
+
+impl RestoreRetry {
+    fn arm(&mut self, now: Instant, delay: Duration) {
+        self.due = now.checked_add(delay);
+        self.failures = 0;
+    }
+
+    fn poll(&mut self, now: Instant, restore: impl FnOnce() -> bool) {
+        if self.due.is_none_or(|due| now < due) {
+            return;
+        }
+        if restore() {
+            self.due = None;
+            return;
+        }
+        self.failures += 1;
+        if self.failures > 5 {
+            self.due = None;
+            return;
+        }
+        let delay_ms = 1_000 << (self.failures - 1);
+        let jitter_ms = RandomState::new().hash_one(self.failures) % (delay_ms / 4 + 1);
+        self.due = Instant::now().checked_add(Duration::from_millis(delay_ms + jitter_ms));
+    }
+}
+
+#[derive(Default)]
+struct MirrorPresence {
+    confirmed: bool,
+    restore: RestoreRetry,
+}
+
+impl MirrorPresence {
+    fn disconnect(&mut self, now: Instant, grace: Duration) {
+        if std::mem::take(&mut self.confirmed) {
+            self.restore.arm(now, grace);
+        }
+    }
+
+    fn confirm(&mut self, pose: &HeadPosePacket, activate: impl FnOnce() -> bool) -> bool {
+        if self.confirmed || !valid_head_pose(pose) {
+            return true;
+        }
+        self.confirmed = activate();
+        if self.confirmed {
+            self.restore = RestoreRetry::default();
+        } else {
+            self.restore.arm(Instant::now(), Duration::ZERO);
+        }
+        self.confirmed
+    }
+}
+
+fn valid_head_pose(pose: &HeadPosePacket) -> bool {
+    pose.pos.iter().chain(&pose.quat).all(|v| v.is_finite())
+        && (0.5..=1.5).contains(&pose.quat.iter().map(|v| v * v).sum::<f32>())
+}
+
+fn notify_ready() -> io::Result<()> {
+    let Some(socket) = std::env::var_os("NOTIFY_SOCKET") else {
+        return Ok(());
+    };
+    notify_ready_to(&socket)
+}
+
+fn notify_ready_to(socket: &std::ffi::OsStr) -> io::Result<()> {
+    let address = match socket.as_bytes().strip_prefix(b"@") {
+        Some(name) => UnixSocketAddr::from_abstract_name(name)?,
+        None => UnixSocketAddr::from_pathname(socket)?,
+    };
+    UnixDatagram::unbound()?.send_to_addr(b"READY=1", &address)?;
+    Ok(())
+}
+
 fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
+    let listener = NativeListener::bind(&cfg.bind, cfg.lan_interface.as_deref())?;
     let mut layout = CockpitLayout::from_specs(
         &cfg.mirror_panels,
         cfg.panel_width_m,
@@ -1077,8 +1248,6 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let listener = TcpListener::bind(&cfg.bind)?;
-    listener.set_nonblocking(true)?;
     let local_addr = listener.local_addr()?;
     eprintln!(
         "[schorl-native] MIRROR MODE listening on tcp://{local_addr} (panels={}, preset={}, res_mode={})",
@@ -1087,16 +1256,16 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
         layout.resolution_mode.as_str()
     );
 
-    // Automatically advertise over LAN Wi-Fi when bound to wildcard/LAN IP.
-    let _discovery_beacon = if let Some(dport) = cfg.discovery_port
-        && should_advertise_lan(&cfg.bind)
+    let _discovery_beacon = if let (Some(dport), Some(interface), SocketAddr::V4(address)) =
+        (cfg.discovery_port, cfg.lan_interface.as_deref(), local_addr)
     {
         Some(LanDiscoveryBeacon::spawn(
-            local_addr.port(),
+            address,
             dport,
             "mirror",
             Arc::clone(&panel_count_atomic),
-        ))
+            interface,
+        )?)
     } else {
         None
     };
@@ -1118,6 +1287,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut encoder = start_encoder(&cfg, enc_w, enc_h)?;
+    notify_ready()?;
     eprintln!(
         "[schorl-native] H.264 BT.709 mirror encoder ready: {} ({}x{}, qp={}, max_bitrate={:?} Mbps)",
         encoder.backend().as_str(),
@@ -1144,9 +1314,8 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
     let mut prev_buttons: [u8; 2] = [0; 2];
 
     let mut client: Option<ConnectedClient> = None;
-    let mut had_client_session = false;
-    let mut disconnected_at: Option<Instant> = None;
-    let mut restore_fired_for_disconnect = false;
+    let mut presence = MirrorPresence::default();
+    let restore_delay = Duration::from_secs(cfg.disconnect_restore_secs);
 
     let mut frame_seq: u32 = 0;
     let mut single_local_yuv: Vec<u8> = Vec::new();
@@ -1432,8 +1601,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                     {
                         eprintln!("[schorl-native] client disconnected on shader push: {e}");
                         client = None;
-                        disconnected_at = Some(Instant::now());
-                        restore_fired_for_disconnect = false;
+                        presence.disconnect(Instant::now(), restore_delay);
                     }
                 }
             }
@@ -1441,35 +1609,28 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
 
         // 3. Accept incoming Quest 3 connection (USB wired or Wi-Fi LAN)
         match listener.accept() {
-            Ok((stream, peer)) => {
-                let _ = stream.set_nodelay(true);
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                match stream.try_clone() {
-                    Ok(reader_stream) => {
-                        let _ = reader_stream.set_nonblocking(false);
-                        let rx = spawn_reader_thread(reader_stream);
-                        eprintln!("[schorl-native] Quest 3 client connected from {peer}");
-                        let mut connected = ConnectedClient { writer: stream, rx };
-                        let init_ok =
-                            write_shader_source(&mut connected.writer, shader_id, &shader_src)
-                                .is_ok()
-                                && write_host_cursor(&mut connected.writer, 0, 0.5, 0.5, 0).is_ok();
-                        if init_ok {
-                            client = Some(connected);
-                            had_client_session = true;
-                            disconnected_at = None;
-                            restore_fired_for_disconnect = false;
-                            layout_dirty = true;
-                            needs_keyframe = true;
-                            frame_dirty = true;
-                            initial_head_centered = false;
-                            last_head_pose_at = None;
-                            settle_recenter_at = None;
-                        }
+            Ok((stream, peer)) => match stream.try_clone() {
+                Ok(reader_stream) => {
+                    eprintln!("[schorl-native] Quest 3 client connected from {peer}");
+                    let mut connected = ConnectedClient::new(stream, reader_stream);
+                    let init_ok =
+                        write_shader_source(&mut connected.writer, shader_id, &shader_src).is_ok()
+                            && write_host_cursor(&mut connected.writer, 0, 0.5, 0.5, 0).is_ok();
+                    if init_ok {
+                        presence.disconnect(Instant::now(), restore_delay);
+                        client = Some(connected);
+                        grab = None;
+                        prev_buttons = [0; 2];
+                        layout_dirty = true;
+                        needs_keyframe = true;
+                        frame_dirty = true;
+                        initial_head_centered = false;
+                        last_head_pose_at = None;
+                        settle_recenter_at = None;
                     }
-                    Err(e) => eprintln!("[schorl-native] stream clone failed: {e}"),
                 }
-            }
+                Err(e) => eprintln!("[schorl-native] stream clone failed: {e}"),
+            },
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) => eprintln!("[schorl-native] accept error: {e}"),
         }
@@ -1482,7 +1643,11 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
             loop {
                 match c.rx.try_recv() {
                     Ok(Ok(Some(ClientMessage::Controller(ctrl)))) => ctrl_events.push(ctrl),
-                    Ok(Ok(Some(ClientMessage::HeadPose(hp)))) => head_event = Some(hp),
+                    Ok(Ok(Some(ClientMessage::HeadPose(hp)))) => {
+                        if valid_head_pose(&hp) {
+                            head_event = Some(hp);
+                        }
+                    }
                     Ok(Ok(Some(ClientMessage::ReqKeyframe))) => {
                         needs_keyframe = true;
                     }
@@ -1500,8 +1665,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                         latest_disp_fps = tel.display_fps;
                         latest_dec_fps = tel.decode_fps;
                         latest_gpu_ms = tel.gpu_frame_ms;
-                        let primary_cap_fps =
-                            runtimes.first().map_or(0.0, |rt| rt.latest_cap_fps);
+                        let primary_cap_fps = runtimes.first().map_or(0.0, |rt| rt.latest_cap_fps);
                         eprintln!(
                             "[quest3] display={:.1} fps  decode={:.1} fps  host_cap={:.1} fps  host_enc={:.1} fps  frame={:.2} ms  drops={}  shader=#{}  panels={}",
                             tel.display_fps,
@@ -1532,24 +1696,37 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        if disconnect {
+        if disconnect || client.as_ref().is_some_and(ConnectedClient::reader_ended) {
             client = None;
+            head_event = None;
+            ctrl_events.clear();
             grab = None;
-            disconnected_at = Some(Instant::now());
-            restore_fired_for_disconnect = false;
+            presence.disconnect(Instant::now(), restore_delay);
         }
 
-        // 4b. Automatic physical monitor restore after Quest disconnect grace window
-        if client.is_none()
-            && had_client_session
-            && !restore_fired_for_disconnect
-            && cfg.disconnect_restore_secs > 0
-            && let Some(cmd) = cfg.on_disconnect_cmd.as_deref()
-            && let Some(since) = disconnected_at
-            && since.elapsed() >= Duration::from_secs(cfg.disconnect_restore_secs)
+        // A transport (including adb reverse) can connect before the headset is in use.
+        if let Some(connected) = client.as_ref()
+            && let Some(pose) = head_event.as_ref()
+            && !presence.confirm(pose, || {
+                connected.confirm_activation(|| {
+                    cfg.on_reconnect_cmd
+                        .as_deref()
+                        .is_none_or(|cmd| run_cockpit_hook(cmd, "headset activation"))
+                })
+            })
         {
-            restore_fired_for_disconnect = true;
-            run_disconnect_restore_hook(cmd);
+            client = None;
+            head_event = None;
+            ctrl_events.clear();
+            grab = None;
+        }
+
+        if !presence.confirmed
+            && let Some(cmd) = cfg.on_disconnect_cmd.as_deref()
+        {
+            presence.restore.poll(Instant::now(), || {
+                run_cockpit_hook(cmd, "physical 4K restore")
+            });
         }
 
         // 5. Automatic mount/resume eye-level cockpit recenter + 0.65s settle recenter
@@ -1572,7 +1749,11 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!(
                     "[schorl-native] auto-centered {} cockpit panel(s) ({}, pos=({:.2},{:.2},{:.2}), yaw={:.0} deg)",
                     layout.enabled_count(),
-                    if resumed_after_gap { "mount/resume" } else { "initial" },
+                    if resumed_after_gap {
+                        "mount/resume"
+                    } else {
+                        "initial"
+                    },
                     head_anchor.pos.x,
                     head_anchor.pos.y,
                     head_anchor.pos.z,
@@ -1659,9 +1840,9 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                                 (active_grab.distance + ctrl.stick[1] * 0.03).clamp(0.55, 5.0);
                         }
                         if ctrl.stick[0].abs() > 0.2 {
-                            layout.panels[pidx].width_m =
-                                (layout.panels[pidx].width_m * (1.0 + ctrl.stick[0] * 0.02))
-                                    .clamp(0.45, 4.50);
+                            layout.panels[pidx].width_m = (layout.panels[pidx].width_m
+                                * (1.0 + ctrl.stick[0] * 0.02))
+                                .clamp(0.45, 4.50);
                         }
                         let target = Vec3::new(
                             origin.x + dir.x * active_grab.distance + active_grab.offset.x,
@@ -1815,9 +1996,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
         }
 
         // 8. Push multi-panel SCENE_LAYOUT whenever pose/size/grab/UV changes
-        if layout_dirty
-            && let Some(c) = client.as_mut()
-        {
+        if layout_dirty && let Some(c) = client.as_mut() {
             let active_anchor = last_centered_anchor.unwrap_or(head_anchor);
             let poses = layout.compute_world_poses(active_anchor);
             let mut entries = Vec::with_capacity(poses.len());
@@ -1854,8 +2033,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
             if let Err(e) = write_scene_layout(&mut c.writer, &entries) {
                 eprintln!("[schorl-native] layout write failed: {e}");
                 client = None;
-                disconnected_at = Some(Instant::now());
-                restore_fired_for_disconnect = false;
+                presence.disconnect(Instant::now(), restore_delay);
             } else {
                 layout_dirty = false;
             }
@@ -1868,9 +2046,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
         } else {
             Duration::from_millis(14)
         };
-        if any_frame_ready
-            && let Some(c) = client.as_mut()
-        {
+        if any_frame_ready && let Some(c) = client.as_mut() {
             let interval_ok = last_encode.elapsed() >= encode_min_interval;
             let flush_tail = needs_tail_flush && !frame_dirty && interval_ok;
             if needs_keyframe || (frame_dirty && interval_ok) || flush_tail {
@@ -1924,8 +2100,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                     ) {
                         eprintln!("[schorl-native] video write failed: {e}");
                         client = None;
-                        disconnected_at = Some(Instant::now());
-                        restore_fired_for_disconnect = false;
+                        presence.disconnect(Instant::now(), restore_delay);
                     }
                 }
             }
@@ -1967,12 +2142,10 @@ fn format_mirror_status(
 ) -> String {
     let enabled_indices = layout.enabled_indices();
     let multi_mode = enabled_indices.len() >= 2;
-    let p0_sz = layout
-        .panels
-        .first()
-        .map_or([DEFAULT_MAIN_WIDTH_M, DEFAULT_MAIN_WIDTH_M * 9.0 / 16.0], |p| {
-            p.size_m()
-        });
+    let p0_sz = layout.panels.first().map_or(
+        [DEFAULT_MAIN_WIDTH_M, DEFAULT_MAIN_WIDTH_M * 9.0 / 16.0],
+        |p| p.size_m(),
+    );
     let (out0, back0, gen0, cap_ms0, conv_ms0, cap_fps0) = runtimes
         .first()
         .map(|rt| {
@@ -2015,7 +2188,10 @@ fn format_mirror_status(
             let slot_desc = if !panel.enabled {
                 "disabled".to_owned()
             } else if multi_mode {
-                let slot_pos = enabled_indices.iter().position(|&ei| ei == idx).unwrap_or(0);
+                let slot_pos = enabled_indices
+                    .iter()
+                    .position(|&ei| ei == idx)
+                    .unwrap_or(0);
                 atlas.slot(slot_pos).map_or_else(
                     || "none".to_owned(),
                     |s| {
@@ -2034,7 +2210,14 @@ fn format_mirror_status(
                     let (c, b, cm, cvm) = rt
                         .shared
                         .lock()
-                        .map(|s| (s.connected, s.backend.clone(), s.last_capture_ms, s.last_convert_ms))
+                        .map(|s| {
+                            (
+                                s.connected,
+                                s.backend.clone(),
+                                s.last_capture_ms,
+                                s.last_convert_ms,
+                            )
+                        })
                         .unwrap_or_default();
                     (c, b, cm, cvm, rt.latest_cap_fps)
                 })
@@ -2063,6 +2246,7 @@ fn format_mirror_status(
 }
 
 fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
+    let listener = NativeListener::bind(&cfg.bind, cfg.lan_interface.as_deref())?;
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let log: Arc<dyn schorl_core::log::LogSink> = Arc::new(StdoutJsonLogSink);
     let ids = Arc::new(Uuidv7IdGen);
@@ -2093,26 +2277,23 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let listener = TcpListener::bind(&cfg.bind)?;
-    listener.set_nonblocking(true)?;
     let local_addr = listener.local_addr()?;
-    eprintln!(
-        "[schorl-native] listening for Quest 3 native client on tcp://{local_addr}"
-    );
+    eprintln!("[schorl-native] listening for Quest 3 native client on tcp://{local_addr}");
     eprintln!(
         "[schorl-native] USB shortcut: adb -s <QUEST_SERIAL> reverse tcp:{DEFAULT_PORT} tcp:{DEFAULT_PORT}"
     );
 
     let window_count_atomic = Arc::new(AtomicUsize::new(0));
-    let _discovery_beacon = if let Some(dport) = cfg.discovery_port
-        && should_advertise_lan(&cfg.bind)
+    let _discovery_beacon = if let (Some(dport), Some(interface), SocketAddr::V4(address)) =
+        (cfg.discovery_port, cfg.lan_interface.as_deref(), local_addr)
     {
         Some(LanDiscoveryBeacon::spawn(
-            local_addr.port(),
+            address,
             dport,
             "compositor",
             Arc::clone(&window_count_atomic),
-        ))
+            interface,
+        )?)
     } else {
         None
     };
@@ -2206,17 +2387,18 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                         host_cursor_uv = [(x as f32).clamp(0.0, 1.0), (y as f32).clamp(0.0, 1.0)];
                         cursor_dirty = true;
                         if let Some(fid) = focused_window.as_ref() {
-                            let (pw, ph) = atlas.cached_size(fid).unwrap_or((
-                                cfg.window_size.0 as u32,
-                                cfg.window_size.1 as u32,
-                            ));
+                            let (pw, ph) = atlas
+                                .cached_size(fid)
+                                .unwrap_or((cfg.window_size.0 as u32, cfg.window_size.1 as u32));
                             let px = ((x * pw as f64).round() as i32)
                                 .clamp(0, (pw as i32).saturating_sub(1));
                             let py = ((y * ph as f64).round() as i32)
                                 .clamp(0, (ph as i32).saturating_sub(1));
-                            let _ = compositor
-                                .state_mut()
-                                .point_at_local(fid, PixelPoint { x: px, y: py }, time_ms);
+                            let _ = compositor.state_mut().point_at_local(
+                                fid,
+                                PixelPoint { x: px, y: py },
+                                time_ms,
+                            );
                         }
                     }
                     NativeHostInputEvent::Button { button, state } => {
@@ -2516,33 +2698,26 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
 
         // 4. Accept incoming Quest 3 native connection (replaces stale client)
         match listener.accept() {
-            Ok((stream, peer)) => {
-                let _ = stream.set_nodelay(true);
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                match stream.try_clone() {
-                    Ok(reader_stream) => {
-                        let _ = reader_stream.set_nonblocking(false);
-                        let rx = spawn_reader_thread(reader_stream);
-                        eprintln!("[schorl-native] Quest 3 client connected from {peer}");
-                        let mut connected = ConnectedClient { writer: stream, rx };
-                        let init_ok =
-                            write_shader_source(&mut connected.writer, shader_id, &shader_src)
-                                .is_ok();
-                        if init_ok {
-                            client = Some(connected);
-                            layout_dirty = true;
-                            cursor_dirty = true;
-                            cursor_urgent = true;
-                            needs_keyframe = true;
-                            initial_head_centered = false;
-                            last_head_pose_at = None;
-                            settle_recenter_at = None;
-                            atlas.mark_dirty();
-                        }
+            Ok((stream, peer)) => match stream.try_clone() {
+                Ok(reader_stream) => {
+                    eprintln!("[schorl-native] Quest 3 client connected from {peer}");
+                    let mut connected = ConnectedClient::new(stream, reader_stream);
+                    let init_ok =
+                        write_shader_source(&mut connected.writer, shader_id, &shader_src).is_ok();
+                    if init_ok {
+                        client = Some(connected);
+                        layout_dirty = true;
+                        cursor_dirty = true;
+                        cursor_urgent = true;
+                        needs_keyframe = true;
+                        initial_head_centered = false;
+                        last_head_pose_at = None;
+                        settle_recenter_at = None;
+                        atlas.mark_dirty();
                     }
-                    Err(e) => eprintln!("[schorl-native] stream clone failed: {e}"),
                 }
-            }
+                Err(e) => eprintln!("[schorl-native] stream clone failed: {e}"),
+            },
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(e) => eprintln!("[schorl-native] accept error: {e}"),
         }
@@ -2631,7 +2806,11 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!(
                     "[schorl-native] auto-centered {} windows in front of Quest 3 head ({}, pos=({:.2},{:.2},{:.2}), yaw={:.0} deg)",
                     active_ids.len(),
-                    if resumed_after_gap { "mount/resume" } else { "initial" },
+                    if resumed_after_gap {
+                        "mount/resume"
+                    } else {
+                        "initial"
+                    },
                     head_anchor.pos.x,
                     head_anchor.pos.y,
                     head_anchor.pos.z,
@@ -2704,9 +2883,7 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
         }
 
         // 7. Push SCENE_LAYOUT whenever window geometry, focus, or UV slots change
-        if layout_dirty
-            && let Some(c) = client.as_mut()
-        {
+        if layout_dirty && let Some(c) = client.as_mut() {
             let entries = build_layout_entries(
                 &active_ids,
                 &windows,
@@ -2957,9 +3134,11 @@ fn handle_controller(
             let (pw, ph) = atlas.cached_size(&hit_id).unwrap_or((1600, 1000));
             let px = ((u * pw as f32).round() as i32).clamp(0, (pw as i32).saturating_sub(1));
             let py = ((v * ph as f32).round() as i32).clamp(0, (ph as i32).saturating_sub(1));
-            let _ = compositor
-                .state_mut()
-                .point_at_local(&hit_id, PixelPoint { x: px, y: py }, time_ms);
+            let _ = compositor.state_mut().point_at_local(
+                &hit_id,
+                PixelPoint { x: px, y: py },
+                time_ms,
+            );
         }
 
         // Thumbstick scroll when pointing at a window (not gripping)
@@ -3061,6 +3240,111 @@ mod tests {
     }
 
     #[test]
+    fn restore_retries_transient_failure_within_the_same_disconnect() {
+        let mut retry = RestoreRetry::default();
+        let now = Instant::now();
+        let mut attempts = 0;
+        retry.arm(now, Duration::from_secs(15));
+        retry.poll(now, || panic!("restore ran before the grace period"));
+        retry.poll(retry.due.unwrap(), || {
+            attempts += 1;
+            run_cockpit_hook("exit 1", "physical 4K restore test")
+        });
+        assert_eq!(retry.failures, 1);
+        retry.poll(retry.due.unwrap() - Duration::from_millis(1), || {
+            panic!("restore ran before retry backoff")
+        });
+        retry.poll(retry.due.unwrap(), || {
+            attempts += 1;
+            run_cockpit_hook("exit 0", "physical 4K restore test")
+        });
+        assert_eq!(attempts, 2);
+        retry.poll(now + Duration::from_secs(600), || {
+            panic!("restore retried after success")
+        });
+    }
+
+    #[test]
+    fn restore_stops_after_five_retries() {
+        let mut retry = RestoreRetry::default();
+        retry.arm(Instant::now(), Duration::from_secs(15));
+        for _ in 0..6 {
+            retry.poll(retry.due.unwrap(), || false);
+        }
+        assert!(retry.due.is_none());
+    }
+
+    #[test]
+    fn invalid_or_missing_tracking_does_not_activate_the_physical_switch() {
+        let mut presence = MirrorPresence::default();
+        let now = Instant::now();
+        presence.disconnect(now, Duration::ZERO);
+        presence
+            .restore
+            .poll(now, || panic!("there was no active session to restore"));
+        let invalid = HeadPosePacket {
+            pos: [0.0, f32::NAN, 0.0],
+            quat: [0.0, 0.0, 0.0, 1.0],
+        };
+        assert!(presence.confirm(&invalid, || panic!("invalid tracking activated the switch")));
+        assert!(!presence.confirmed);
+    }
+
+    #[test]
+    fn confirmed_headset_disconnect_with_zero_grace_restores_immediately() {
+        let mut presence = MirrorPresence::default();
+        let pose = HeadPosePacket {
+            pos: [0.0; 3],
+            quat: [0.0, 0.0, 0.0, 1.0],
+        };
+        assert!(presence.confirm(&pose, || true));
+        assert!(presence.confirm(&pose, || panic!(
+            "activation ran twice for the same connection"
+        )));
+        let now = Instant::now();
+        presence.disconnect(now, Duration::ZERO);
+        let mut restored = false;
+        presence.restore.poll(now, || {
+            restored = true;
+            true
+        });
+        assert!(restored);
+    }
+
+    #[test]
+    fn a_reader_that_ends_during_activation_invalidates_the_reply() {
+        let (host, peer) = UnixStream::pair().unwrap();
+        let host = NativeStream::Lan(host);
+        let reader = host.try_clone().unwrap();
+        let client = ConnectedClient::new(host, reader);
+        assert!(client.confirm_activation(|| true));
+        assert!(!client.confirm_activation(|| {
+            drop(peer);
+            assert!(matches!(
+                client.rx.recv_timeout(Duration::from_secs(1)),
+                Ok(Ok(None))
+            ));
+            true
+        }));
+        assert!(!client.confirm_activation(|| panic!("ended peer was allowed to activate")));
+    }
+
+    #[test]
+    fn readiness_uses_the_service_notification_socket() {
+        let name = format!("schorl-ready-{}", std::process::id());
+        let address = UnixSocketAddr::from_abstract_name(name.as_bytes()).unwrap();
+        let manager = UnixDatagram::bind_addr(&address).unwrap();
+        manager
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        let destination = format!("@{name}");
+        notify_ready_to(std::ffi::OsStr::new(&destination)).unwrap();
+        let mut message = [0; 64];
+        let size = manager.recv(&mut message).unwrap();
+        assert_eq!(&message[..size], b"READY=1");
+    }
+
+    #[test]
     fn cli_preserves_single_mirror_output_backwards_compatibility() {
         let cfg = parse_args_from(args(&[
             "--bind",
@@ -3085,7 +3369,9 @@ mod tests {
     fn cli_parses_multi_panel_cockpit_and_wifi_options() {
         let cfg = parse_args_from(args(&[
             "--bind",
-            "0.0.0.0:27189",
+            "192.0.2.10:27189",
+            "--lan-interface",
+            "enp4s0",
             "--encoder",
             "auto",
             "--mirror-panel",
@@ -3109,7 +3395,11 @@ mod tests {
         assert_eq!(cfg.mirror_panels[1].role, Some(PanelRole::Right));
         assert_eq!(cfg.mirror_panels[2].role, Some(PanelRole::Bottom));
         assert_eq!(cfg.cockpit_preset, Some(CockpitPreset::CockpitRight));
-        assert_eq!(cfg.resolved_max_bitrate_mbps(), Some(DEFAULT_WIFI_MAX_BITRATE_MBPS));
+        assert_eq!(cfg.lan_interface.as_deref(), Some("enp4s0"));
+        assert_eq!(
+            cfg.resolved_max_bitrate_mbps(),
+            Some(DEFAULT_WIFI_MAX_BITRATE_MBPS)
+        );
         assert_eq!(cfg.on_disconnect_cmd.as_deref(), Some("echo restore"));
         assert_eq!(cfg.disconnect_restore_secs, 12);
     }

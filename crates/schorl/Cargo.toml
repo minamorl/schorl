@@ -29,6 +29,13 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 rustix = { version = "1", features = ["event", "fs"] }
 memmap2 = "0.9"
 winit = "0.30"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+socket2 = { version = "0.6", features = ["all"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+
+[dev-dependencies]
+rcgen = "0.13"
 
 [lints]
 workspace = true

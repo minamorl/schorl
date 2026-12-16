@@ -221,7 +221,9 @@ pub fn parse_wxh_dims(val: &str, flag: &str) -> Result<(u32, u32), String> {
         .or_else(|| val.split_once('X'))
         .ok_or_else(|| format!("{flag} must be WxH, e.g. 1920x720"))?;
     let ww: u32 = w.parse().map_err(|_| format!("invalid width for {flag}"))?;
-    let hh: u32 = h.parse().map_err(|_| format!("invalid height for {flag}"))?;
+    let hh: u32 = h
+        .parse()
+        .map_err(|_| format!("invalid height for {flag}"))?;
     if ww < 16 || hh < 16 {
         return Err(format!("{flag} dimensions too small (min 16x16)"));
     }
@@ -289,11 +291,12 @@ impl MirrorPanelSpec {
             3 => {
                 let role = PanelRole::parse(parts[1].trim())?;
                 let p2 = parts[2].trim();
-                let max_size = if p2.eq_ignore_ascii_case("native") || p2.eq_ignore_ascii_case("auto") {
-                    None
-                } else {
-                    Some(parse_wxh_dims(p2, "--mirror-panel")?)
-                };
+                let max_size =
+                    if p2.eq_ignore_ascii_case("native") || p2.eq_ignore_ascii_case("auto") {
+                        None
+                    } else {
+                        Some(parse_wxh_dims(p2, "--mirror-panel")?)
+                    };
                 Ok(Self {
                     output: output.to_owned(),
                     role: Some(role),
@@ -606,8 +609,7 @@ impl CockpitLayout {
             .map_or(DEFAULT_MAIN_WIDTH_M, |p| p.width_m);
         let id = self.next_window_id;
         self.next_window_id += 1;
-        let panel =
-            CockpitPanelConfig::for_role(id, spec.output, role, main_w, spec.max_size);
+        let panel = CockpitPanelConfig::for_role(id, spec.output, role, main_w, spec.max_size);
         self.panels.push(panel);
         if self.preset == CockpitPreset::Single && self.panels.len() > 1 {
             self.preset = infer_preset(&self.panels);
@@ -641,9 +643,10 @@ impl CockpitLayout {
             .iter()
             .find(|p| p.enabled && p.role == PanelRole::Center)
             .or_else(|| self.panels.first())
-            .map_or([DEFAULT_MAIN_WIDTH_M, DEFAULT_MAIN_WIDTH_M * 9.0 / 16.0], |p| {
-                p.size_m()
-            });
+            .map_or(
+                [DEFAULT_MAIN_WIDTH_M, DEFAULT_MAIN_WIDTH_M * 9.0 / 16.0],
+                |p| p.size_m(),
+            );
 
         let same_role_rank = self.panels[..panel_idx]
             .iter()
@@ -1127,7 +1130,14 @@ pub fn fit_even_dims(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u3
 }
 
 /// Half-texel inset UV rectangle inside `(atlas_w, atlas_h)`.
-pub fn slot_uv_rect(atlas_w: u32, atlas_h: u32, dst_x: u32, dst_y: u32, copy_w: u32, copy_h: u32) -> [f32; 4] {
+pub fn slot_uv_rect(
+    atlas_w: u32,
+    atlas_h: u32,
+    dst_x: u32,
+    dst_y: u32,
+    copy_w: u32,
+    copy_h: u32,
+) -> [f32; 4] {
     let aw = atlas_w.max(1) as f32;
     let ah = atlas_h.max(1) as f32;
     let u0 = (dst_x as f32 + 0.5) / aw;
@@ -1324,8 +1334,12 @@ impl MirrorAtlas {
         let right_margin = self.width.saturating_sub(budget.dst_x + copy_w);
         let bottom_margin = self.height.saturating_sub(budget.dst_y + copy_h);
         // Never write into another cell: right edge has either >=16px gutter or atlas edge.
-        let pad_right = right_margin >= 2 && (copy_w < budget.max_w || budget.dst_x + budget.max_w + ATLAS_GUTTER_PX <= self.width);
-        let pad_bottom = bottom_margin >= 2 && (copy_h < budget.max_h || budget.dst_y + budget.max_h + ATLAS_GUTTER_PX <= self.height);
+        let pad_right = right_margin >= 2
+            && (copy_w < budget.max_w
+                || budget.dst_x + budget.max_w + ATLAS_GUTTER_PX <= self.width);
+        let pad_bottom = bottom_margin >= 2
+            && (copy_h < budget.max_h
+                || budget.dst_y + budget.max_h + ATLAS_GUTTER_PX <= self.height);
         clamp_yuv420p_edges(
             &mut self.yuv420p,
             self.width,
@@ -1743,10 +1757,10 @@ mod tests {
             for j in (i + 1)..budgets.len() {
                 let a = budgets[i];
                 let b = budgets[j];
-                let sep_x =
-                    a.dst_x + a.max_w + ATLAS_GUTTER_PX <= b.dst_x || b.dst_x + b.max_w + ATLAS_GUTTER_PX <= a.dst_x;
-                let sep_y =
-                    a.dst_y + a.max_h + ATLAS_GUTTER_PX <= b.dst_y || b.dst_y + b.max_h + ATLAS_GUTTER_PX <= a.dst_y;
+                let sep_x = a.dst_x + a.max_w + ATLAS_GUTTER_PX <= b.dst_x
+                    || b.dst_x + b.max_w + ATLAS_GUTTER_PX <= a.dst_x;
+                let sep_y = a.dst_y + a.max_h + ATLAS_GUTTER_PX <= b.dst_y
+                    || b.dst_y + b.max_h + ATLAS_GUTTER_PX <= a.dst_y;
                 assert!(
                     sep_x || sep_y,
                     "slots {i} ({a:?}) and {j} ({b:?}) overlap or violate {ATLAS_GUTTER_PX}px gutter"
@@ -1773,18 +1787,57 @@ mod tests {
         assert_budgets_valid_and_disjoint(3840, 2160, &budgets);
 
         // Center: (0,0) exact 2560x1440 -> native 2K fits 1:1 pixel-perfect (zero resample!)
-        assert_eq!(budgets[0], AtlasCellBudget { dst_x: 0, dst_y: 0, max_w: 2560, max_h: 1440 });
-        assert_eq!(fit_even_dims(2560, 1440, budgets[0].max_w, budgets[0].max_h), (2560, 1440));
-        assert_eq!(fit_even_dims(3840, 2160, budgets[0].max_w, budgets[0].max_h), (2560, 1440));
+        assert_eq!(
+            budgets[0],
+            AtlasCellBudget {
+                dst_x: 0,
+                dst_y: 0,
+                max_w: 2560,
+                max_h: 1440
+            }
+        );
+        assert_eq!(
+            fit_even_dims(2560, 1440, budgets[0].max_w, budgets[0].max_h),
+            (2560, 1440)
+        );
+        assert_eq!(
+            fit_even_dims(3840, 2160, budgets[0].max_w, budgets[0].max_h),
+            (2560, 1440)
+        );
 
         // Side: (2576,0) up to 1264x1440 -> 16px gutter after center (2560..2576)
-        assert_eq!(budgets[1], AtlasCellBudget { dst_x: 2576, dst_y: 0, max_w: 1264, max_h: 1440 });
-        assert_eq!(fit_even_dims(1920, 1080, budgets[1].max_w, budgets[1].max_h), (1264, 710));
+        assert_eq!(
+            budgets[1],
+            AtlasCellBudget {
+                dst_x: 2576,
+                dst_y: 0,
+                max_w: 1264,
+                max_h: 1440
+            }
+        );
+        assert_eq!(
+            fit_even_dims(1920, 1080, budgets[1].max_w, budgets[1].max_h),
+            (1264, 710)
+        );
 
         // Bottom: (0,1456) up to 3840x704 -> 16px gutter below center (1440..1456), 1920x704 fits 1:1
-        assert_eq!(budgets[2], AtlasCellBudget { dst_x: 0, dst_y: 1456, max_w: 3840, max_h: 704 });
-        assert_eq!(fit_even_dims(1920, 704, budgets[2].max_w, budgets[2].max_h), (1920, 704));
-        assert_eq!(fit_even_dims(1920, 720, budgets[2].max_w, budgets[2].max_h), (1876, 704));
+        assert_eq!(
+            budgets[2],
+            AtlasCellBudget {
+                dst_x: 0,
+                dst_y: 1456,
+                max_w: 3840,
+                max_h: 704
+            }
+        );
+        assert_eq!(
+            fit_even_dims(1920, 704, budgets[2].max_w, budgets[2].max_h),
+            (1920, 704)
+        );
+        assert_eq!(
+            fit_even_dims(1920, 720, budgets[2].max_w, budgets[2].max_h),
+            (1876, 704)
+        );
     }
 
     #[test]
@@ -1796,8 +1849,19 @@ mod tests {
             &[PanelRole::Center, PanelRole::Right, PanelRole::Bottom],
             &[PanelRole::Center, PanelRole::Left, PanelRole::Bottom],
             &[PanelRole::Center, PanelRole::Right, PanelRole::Left],
-            &[PanelRole::Center, PanelRole::Right, PanelRole::Left, PanelRole::Bottom],
-            &[PanelRole::Center, PanelRole::Right, PanelRole::Left, PanelRole::Bottom, PanelRole::Top],
+            &[
+                PanelRole::Center,
+                PanelRole::Right,
+                PanelRole::Left,
+                PanelRole::Bottom,
+            ],
+            &[
+                PanelRole::Center,
+                PanelRole::Right,
+                PanelRole::Left,
+                PanelRole::Bottom,
+                PanelRole::Top,
+            ],
             &[PanelRole::Right, PanelRole::Left, PanelRole::Bottom],
         ];
         for mode in [ResolutionMode::Balanced, ResolutionMode::MainPriority] {
@@ -1849,15 +1913,36 @@ mod tests {
         let s2 = atlas.slot(2).expect("s2");
 
         // Verify each panel's pixels landed accurately inside its own slot
-        assert_eq!(y_plane[(s0.dst_y as usize + 4) * aw + (s0.dst_x as usize + 4)], 210);
-        assert_eq!(u_plane[((s0.dst_y as usize + 4) / 2) * uv_w + ((s0.dst_x as usize + 4) / 2)], 90);
-        assert_eq!(v_plane[((s0.dst_y as usize + 4) / 2) * uv_w + ((s0.dst_x as usize + 4) / 2)], 170);
+        assert_eq!(
+            y_plane[(s0.dst_y as usize + 4) * aw + (s0.dst_x as usize + 4)],
+            210
+        );
+        assert_eq!(
+            u_plane[((s0.dst_y as usize + 4) / 2) * uv_w + ((s0.dst_x as usize + 4) / 2)],
+            90
+        );
+        assert_eq!(
+            v_plane[((s0.dst_y as usize + 4) / 2) * uv_w + ((s0.dst_x as usize + 4) / 2)],
+            170
+        );
 
-        assert_eq!(y_plane[(s1.dst_y as usize + 4) * aw + (s1.dst_x as usize + 4)], 140);
-        assert_eq!(u_plane[((s1.dst_y as usize + 4) / 2) * uv_w + ((s1.dst_x as usize + 4) / 2)], 200);
+        assert_eq!(
+            y_plane[(s1.dst_y as usize + 4) * aw + (s1.dst_x as usize + 4)],
+            140
+        );
+        assert_eq!(
+            u_plane[((s1.dst_y as usize + 4) / 2) * uv_w + ((s1.dst_x as usize + 4) / 2)],
+            200
+        );
 
-        assert_eq!(y_plane[(s2.dst_y as usize + 4) * aw + (s2.dst_x as usize + 4)], 75);
-        assert_eq!(v_plane[((s2.dst_y as usize + 4) / 2) * uv_w + ((s2.dst_x as usize + 4) / 2)], 220);
+        assert_eq!(
+            y_plane[(s2.dst_y as usize + 4) * aw + (s2.dst_x as usize + 4)],
+            75
+        );
+        assert_eq!(
+            v_plane[((s2.dst_y as usize + 4) / 2) * uv_w + ((s2.dst_x as usize + 4) / 2)],
+            220
+        );
 
         // Verify the gutter midpoint between slot 0 and slot 1 remains pure BT.709 black
         let gutter_x = (s0.dst_x + s0.copy_w + 8) as usize;
@@ -1868,8 +1953,14 @@ mod tests {
             assert!(s.uv_rect[0] > 0.0 && s.uv_rect[0] < s.uv_rect[2] && s.uv_rect[2] < 1.0);
             assert!(s.uv_rect[1] > 0.0 && s.uv_rect[1] < s.uv_rect[3] && s.uv_rect[3] < 1.0);
         }
-        assert!(s0.uv_rect[2] < s1.uv_rect[0], "center and side UV rectangles must not touch");
-        assert!(s0.uv_rect[3] < s2.uv_rect[1], "center and bottom UV rectangles must not touch");
+        assert!(
+            s0.uv_rect[2] < s1.uv_rect[0],
+            "center and side UV rectangles must not touch"
+        );
+        assert!(
+            s0.uv_rect[3] < s2.uv_rect[1],
+            "center and bottom UV rectangles must not touch"
+        );
     }
 
     #[test]
@@ -1900,16 +1991,27 @@ mod tests {
 
         // 1. Center faces straight back toward user (+Z)
         let n_center = center.quat.rotate(Vec3::new(0.0, 0.0, 1.0));
-        assert!(n_center.x.abs() < 1e-4 && n_center.y.abs() < 1e-4 && (n_center.z - 1.0).abs() < 1e-4);
+        assert!(
+            n_center.x.abs() < 1e-4 && n_center.y.abs() < 1e-4 && (n_center.z - 1.0).abs() < 1e-4
+        );
 
         // 2. Right panel is to the right (+X), angled inward (normal points toward -X and +Z)
         assert!(right.pos.x > center.pos.x + center.size_m[0] * 0.5);
         let n_right = right.quat.rotate(Vec3::new(0.0, 0.0, 1.0));
-        assert!(n_right.x < -0.45, "right panel normal must face inward (-X), got {n_right:?}");
-        assert!(n_right.z > 0.75, "right panel normal must face user (+Z), got {n_right:?}");
+        assert!(
+            n_right.x < -0.45,
+            "right panel normal must face inward (-X), got {n_right:?}"
+        );
+        assert!(
+            n_right.z > 0.75,
+            "right panel normal must face user (+Z), got {n_right:?}"
+        );
         // Inner left edge of right panel does not overlap center right edge
         let right_corners = CockpitLayout::panel_world_corners(&right);
-        let right_min_x = right_corners.iter().map(|c| c.x).fold(f32::INFINITY, f32::min);
+        let right_min_x = right_corners
+            .iter()
+            .map(|c| c.x)
+            .fold(f32::INFINITY, f32::min);
         let center_max_x = center.pos.x + center.size_m[0] * 0.5;
         assert!(
             right_min_x >= center_max_x + 0.07,
@@ -1919,10 +2021,19 @@ mod tests {
         // 3. Bottom panel is below center (-Y), tilted upward (normal points toward +Y and +Z)
         assert!(bottom.pos.y < center.pos.y - center.size_m[1] * 0.5);
         let n_bottom = bottom.quat.rotate(Vec3::new(0.0, 0.0, 1.0));
-        assert!(n_bottom.y > 0.35, "bottom panel normal must tilt upward (+Y), got {n_bottom:?}");
-        assert!(n_bottom.z > 0.85, "bottom panel normal must face user (+Z), got {n_bottom:?}");
+        assert!(
+            n_bottom.y > 0.35,
+            "bottom panel normal must tilt upward (+Y), got {n_bottom:?}"
+        );
+        assert!(
+            n_bottom.z > 0.85,
+            "bottom panel normal must face user (+Z), got {n_bottom:?}"
+        );
         let bottom_corners = CockpitLayout::panel_world_corners(&bottom);
-        let bottom_max_y = bottom_corners.iter().map(|c| c.y).fold(f32::NEG_INFINITY, f32::max);
+        let bottom_max_y = bottom_corners
+            .iter()
+            .map(|c| c.y)
+            .fold(f32::NEG_INFINITY, f32::max);
         let center_min_y = center.pos.y - center.size_m[1] * 0.5;
         assert!(
             bottom_max_y <= center_min_y - 0.05,
@@ -1960,7 +2071,11 @@ mod tests {
     fn mirror_panel_spec_and_ctl_parser_cover_valid_and_invalid_inputs() {
         assert_eq!(
             MirrorPanelSpec::parse("HDMI-A-1").expect("bare"),
-            MirrorPanelSpec { output: "HDMI-A-1".to_owned(), role: None, max_size: None }
+            MirrorPanelSpec {
+                output: "HDMI-A-1".to_owned(),
+                role: None,
+                max_size: None
+            }
         );
         assert_eq!(
             MirrorPanelSpec::parse("SCHORL-SIDE:right:1280x720").expect("full"),
@@ -1993,7 +2108,10 @@ mod tests {
         );
         assert_eq!(
             parse_ctl_command("size 2.5 1.4").unwrap(),
-            CtlCommand::Size { width_m: 2.5, distance_m: Some(1.4) }
+            CtlCommand::Size {
+                width_m: 2.5,
+                distance_m: Some(1.4)
+            }
         );
         assert_eq!(
             parse_ctl_command("max-size native").unwrap(),
@@ -2011,7 +2129,10 @@ mod tests {
         );
         assert_eq!(
             parse_ctl_command("panel-size right 1.5").unwrap(),
-            CtlCommand::PanelSize { target: "right".to_owned(), width_m: 1.5 }
+            CtlCommand::PanelSize {
+                target: "right".to_owned(),
+                width_m: 1.5
+            }
         );
         assert_eq!(
             parse_ctl_command("panel-offset bottom 0.1 -0.2 0.3").unwrap(),
@@ -2022,15 +2143,25 @@ mod tests {
         );
         assert_eq!(
             parse_ctl_command("panel-offset bottom reset").unwrap(),
-            CtlCommand::PanelOffset { target: "bottom".to_owned(), offset: Vec3::ZERO }
+            CtlCommand::PanelOffset {
+                target: "bottom".to_owned(),
+                offset: Vec3::ZERO
+            }
         );
         assert_eq!(
             parse_ctl_command("panel-angle right -35 5").unwrap(),
-            CtlCommand::PanelAngle { target: "right".to_owned(), yaw_deg: -35.0, pitch_deg: 5.0 }
+            CtlCommand::PanelAngle {
+                target: "right".to_owned(),
+                yaw_deg: -35.0,
+                pitch_deg: 5.0
+            }
         );
         assert_eq!(
             parse_ctl_command("panel-max-size center 2560x1440").unwrap(),
-            CtlCommand::PanelMaxSize { target: "center".to_owned(), max_size: Some((2560, 1440)) }
+            CtlCommand::PanelMaxSize {
+                target: "center".to_owned(),
+                max_size: Some((2560, 1440))
+            }
         );
         assert_eq!(
             parse_ctl_command("resolution-mode main-priority").unwrap(),
@@ -2088,9 +2219,15 @@ mod tests {
         assert!(layout.panels[1].yaw_deg > 0.0);
 
         // Duplicate output add must fail
-        assert!(layout.add_panel(MirrorPanelSpec::parse("HDMI-A-1").unwrap()).is_err());
+        assert!(
+            layout
+                .add_panel(MirrorPanelSpec::parse("HDMI-A-1").unwrap())
+                .is_err()
+        );
         // Adding a 4th panel succeeds
-        let idx = layout.add_panel(MirrorPanelSpec::parse("SCHORL-LEFT:left").unwrap()).unwrap();
+        let idx = layout
+            .add_panel(MirrorPanelSpec::parse("SCHORL-LEFT:left").unwrap())
+            .unwrap();
         assert_eq!(idx, 3);
         assert_eq!(layout.panels.len(), 4);
 

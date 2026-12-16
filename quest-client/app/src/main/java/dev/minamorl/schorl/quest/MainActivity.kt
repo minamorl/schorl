@@ -2,11 +2,13 @@ package dev.minamorl.schorl.quest
 
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.graphics.SurfaceTexture
 import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.security.KeyChain
 import android.util.Log
 import android.view.Surface
 import android.view.WindowManager
@@ -18,6 +20,7 @@ class MainActivity : Activity() {
         private const val PREFS_NAME = "schorl_conn"
         private const val KEY_LAST_LAN_HOST = "last_lan_host"
         private const val KEY_LAST_LAN_PORT = "last_lan_port"
+        private const val KEY_LAN_IDENTITY = "lan_keychain_alias"
 
         init {
             System.loadLibrary("openxr_loader")
@@ -32,6 +35,8 @@ class MainActivity : Activity() {
 
     private lateinit var decoder: AtlasVideoDecoder
     private lateinit var connection: HostConnection
+    private var resumed = false
+    private var xrAvailable = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -78,19 +83,41 @@ class MainActivity : Activity() {
             onSceneLayout = { layout -> nativeUpdateSceneLayout(layout.count, layout.floatData, layout.intData) },
             onShaderSource = { shader -> nativePushShader(shader.shaderId, shader.glslSource) },
             onHostCursor = { cur -> nativeUpdateHostCursor(cur.windowId, cur.u, cur.v, cur.flags) },
-            onDisconnected = { decoder.resetForReconnect() }
+            onDisconnected = { decoder.resetForReconnect() },
+            lanTls = {
+                prefs.getString(KEY_LAN_IDENTITY, null)?.let { LanTls.context(applicationContext, it) }
+            }
         )
 
         nativeStart(this, renderScale)
         connection.start()
+        handlePairingIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handlePairingIntent(intent)
+    }
+
+    private fun handlePairingIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra("pair_lan", false) != true) return
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        KeyChain.choosePrivateKeyAlias(this, { alias ->
+            if (alias != null) prefs.edit().putString(KEY_LAN_IDENTITY, alias).apply()
+        }, null, null, null, -1, prefs.getString(KEY_LAN_IDENTITY, null))
     }
 
     override fun onResume() {
         super.onResume()
+        resumed = true
+        connection.setStreamingAllowed(xrAvailable)
         nativeSetPaused(false)
     }
 
     override fun onPause() {
+        resumed = false
+        connection.setStreamingAllowed(false)
         nativeSetPaused(true)
         super.onPause()
     }
@@ -110,6 +137,17 @@ class MainActivity : Activity() {
         decoderSurface = null
         surfaceTexture = null
         super.onDestroy()
+    }
+
+    /** The OpenXR event loop calls this when wearing or session visibility changes. */
+    @Suppress("unused")
+    fun onXrAvailability(available: Boolean) {
+        runOnUiThread {
+            if (!isDestroyed) {
+                xrAvailable = available
+                connection.setStreamingAllowed(resumed && available)
+            }
+        }
     }
 
     /** Called from C++ OpenXR GL thread once the external OES texture ID is created. */

@@ -39,6 +39,15 @@ if [[ -z "$QUEST_SERIAL" ]]; then
     exit 1
 fi
 
+if ! quest_model="$("$ADB" -s "$QUEST_SERIAL" shell getprop ro.product.model)"; then
+    echo "[quest-native] Could not verify the selected headset model." >&2
+    exit 1
+fi
+case "${quest_model//$'\r'/}" in
+    'Quest 3'|'Meta Quest 3'|'Oculus Quest 3') ;;
+    *) echo "[quest-native] The selected device must report Quest 3." >&2; exit 1 ;;
+esac
+
 echo "[quest-native] Using Quest 3 serial: $QUEST_SERIAL (mode=$MODE)"
 if [[ -f "$APK" && "${SCHORL_SKIP_INSTALL:-0}" != "1" ]]; then
     echo "[quest-native] Installing $APK ..."

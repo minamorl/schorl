@@ -198,7 +198,10 @@ impl NativeH264Encoder {
         let ffmpeg_bin = ffmpeg_bin.into();
         options.qp = options.qp.clamp(10, 32);
         options.gop = options.gop.clamp(15, 300);
-        options.max_bitrate_mbps = options.max_bitrate_mbps.filter(|&m| m > 0).map(|m| m.clamp(5, 200));
+        options.max_bitrate_mbps = options
+            .max_bitrate_mbps
+            .filter(|&m| m > 0)
+            .map(|m| m.clamp(5, 200));
         let mut child = spawn_ffmpeg(&ffmpeg_bin, width, height, options)?;
         let stdin = child
             .stdin
@@ -452,12 +455,7 @@ pub fn build_ffmpeg_args(width: u32, height: u32, options: EncoderOptions) -> Ve
                     format!("{buf_mbps}M"),
                 ]);
             }
-            args.extend([
-                "-bf".to_owned(),
-                "0".to_owned(),
-                "-g".to_owned(),
-                gop_str,
-            ]);
+            args.extend(["-bf".to_owned(), "0".to_owned(), "-g".to_owned(), gop_str]);
         }
     }
 
@@ -528,7 +526,10 @@ pub fn parse_avc_decoder_config(buf: &[u8]) -> io::Result<(usize, Vec<u8>)> {
         let len = u16::from_be_bytes([buf[off], buf[off + 1]]) as usize;
         off += 2;
         if off + len > buf.len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated SPS body"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated SPS body",
+            ));
         }
         out.extend_from_slice(&[0, 0, 0, 1]);
         out.extend_from_slice(&buf[off..off + len]);
@@ -536,7 +537,10 @@ pub fn parse_avc_decoder_config(buf: &[u8]) -> io::Result<(usize, Vec<u8>)> {
     }
 
     if off >= buf.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "missing PPS count"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing PPS count",
+        ));
     }
     let num_pps = buf[off] as usize;
     off += 1;
@@ -547,7 +551,10 @@ pub fn parse_avc_decoder_config(buf: &[u8]) -> io::Result<(usize, Vec<u8>)> {
         let len = u16::from_be_bytes([buf[off], buf[off + 1]]) as usize;
         off += 2;
         if off + len > buf.len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated PPS body"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated PPS body",
+            ));
         }
         out.extend_from_slice(&[0, 0, 0, 1]);
         out.extend_from_slice(&buf[off..off + len]);
@@ -671,7 +678,8 @@ mod tests {
 
     #[test]
     fn ffmpeg_args_configure_vaapi_and_wifi_vbv_properly() {
-        let vaapi_cqp = build_ffmpeg_args(3840, 2160, EncoderOptions::new(EncoderBackend::Vaapi, 16));
+        let vaapi_cqp =
+            build_ffmpeg_args(3840, 2160, EncoderOptions::new(EncoderBackend::Vaapi, 16));
         assert!(vaapi_cqp.windows(2).any(|w| w == ["-rc_mode", "CQP"]));
         assert!(vaapi_cqp.windows(2).any(|w| w == ["-qp", "16"]));
         assert!(vaapi_cqp.windows(2).any(|w| w == ["-colorspace", "bt709"]));

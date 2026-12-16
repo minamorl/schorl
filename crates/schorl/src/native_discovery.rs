@@ -6,15 +6,18 @@
 //! - Host periodically broadcasts `SCHORL_BEACON_V1 port=<P> host=<H> mode=<M> panels=<N>`
 //!   every 1 second to `255.255.255.255:27190` (works even if host inbound UDP
 //!   port 27190 is blocked by the host firewall!).
-//! - Host also listens on `0.0.0.0:27190` and immediately unicast-replies to
+//! - The designated interface receives UDP probes and immediately unicast-replies to
 //!   `SCHORL_DISCOVER_V1` probes from Quest 3 for sub-10ms discovery when UDP
 //!   27190 is open on the LAN interface.
 
-use std::net::{SocketAddr, UdpSocket};
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use socket2::{Domain, Protocol, Socket, Type};
 
 /// Default UDP port for Quest 3 <-> host LAN discovery beacons and probes.
 pub const DEFAULT_DISCOVERY_PORT: u16 = 27190;
@@ -71,9 +74,7 @@ pub fn format_beacon_payload(tcp_port: u16, hostname: &str, mode: &str, panels: 
     } else {
         clean_mode.as_str()
     };
-    format!(
-        "{BEACON_PREFIX} port={tcp_port} host={host_label} mode={mode_label} panels={panels}\n"
-    )
+    format!("{BEACON_PREFIX} port={tcp_port} host={host_label} mode={mode_label} panels={panels}\n")
 }
 
 /// Parse a v1 UDP beacon payload. Returns `None` for malformed packets.
@@ -139,36 +140,29 @@ pub struct LanDiscoveryBeacon {
 impl LanDiscoveryBeacon {
     /// Start the UDP beacon + probe responder thread.
     pub fn spawn(
-        tcp_port: u16,
+        tcp_addr: std::net::SocketAddrV4,
         discovery_port: u16,
         mode: &'static str,
         panel_count: Arc<AtomicUsize>,
-    ) -> Self {
+        interface: &str,
+    ) -> io::Result<Self> {
+        let bind = |ip, port| -> io::Result<UdpSocket> {
+            let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+            socket.bind_device(Some(interface.as_bytes()))?;
+            socket.bind(&SocketAddr::from((ip, port)).into())?;
+            Ok(socket.into())
+        };
+        let receiver = bind(Ipv4Addr::UNSPECIFIED, discovery_port)?;
+        receiver.set_read_timeout(Some(Duration::from_millis(200)))?;
+        // The beacon source address must match the TLS listener, even on interfaces with aliases.
+        let sender = bind(*tcp_addr.ip(), 0)?;
+        sender.set_broadcast(true)?;
+        let tcp_port = tcp_addr.port();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let handle = thread::spawn(move || {
-            let (sock, listening) = match UdpSocket::bind(("0.0.0.0", discovery_port)) {
-                Ok(s) => (s, true),
-                Err(e) => {
-                    eprintln!(
-                        "[schorl-native] LAN discovery bind 0.0.0.0:{discovery_port} failed ({e}); falling back to broadcast-only"
-                    );
-                    match UdpSocket::bind(("0.0.0.0", 0)) {
-                        Ok(s) => (s, false),
-                        Err(e2) => {
-                            eprintln!("[schorl-native] LAN discovery UDP unavailable: {e2}");
-                            return;
-                        }
-                    }
-                }
-            };
-            let _ = sock.set_broadcast(true);
-            let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
             let hostname = read_hostname();
             let bcast_addr = SocketAddr::from(([255, 255, 255, 255], discovery_port));
-            eprintln!(
-                "[schorl-native] LAN Wi-Fi discovery active: udp/{discovery_port} (listen={listening}, beacon->tcp/{tcp_port}, host={hostname})"
-            );
 
             let mut last_bcast = Instant::now() - Duration::from_secs(5);
             let mut buf = [0u8; 256];
@@ -180,31 +174,27 @@ impl LanDiscoveryBeacon {
                         mode,
                         panel_count.load(Ordering::Relaxed),
                     );
-                    let _ = sock.send_to(payload.as_bytes(), bcast_addr);
+                    let _ = sender.send_to(payload.as_bytes(), bcast_addr);
                     last_bcast = Instant::now();
                 }
-                if listening {
-                    if let Ok((n, src)) = sock.recv_from(&mut buf)
-                        && let Ok(text) = std::str::from_utf8(&buf[..n])
-                        && text.trim_start().starts_with(DISCOVER_MAGIC)
-                    {
-                        let payload = format_beacon_payload(
-                            tcp_port,
-                            &hostname,
-                            mode,
-                            panel_count.load(Ordering::Relaxed),
-                        );
-                        let _ = sock.send_to(payload.as_bytes(), src);
-                    }
-                } else {
-                    thread::sleep(Duration::from_millis(200));
+                if let Ok((n, src)) = receiver.recv_from(&mut buf)
+                    && let Ok(text) = std::str::from_utf8(&buf[..n])
+                    && text.trim() == DISCOVER_MAGIC
+                {
+                    let payload = format_beacon_payload(
+                        tcp_port,
+                        &hostname,
+                        mode,
+                        panel_count.load(Ordering::Relaxed),
+                    );
+                    let _ = sender.send_to(payload.as_bytes(), src);
                 }
             }
         });
-        Self {
+        Ok(Self {
             stop,
             handle: Some(handle),
-        }
+        })
     }
 }
 

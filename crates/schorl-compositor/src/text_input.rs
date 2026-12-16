@@ -191,25 +191,14 @@ impl Dispatch<ZwpTextInputV3, ()> for SchorlCompositor {
             }
             zwp_text_input_v3::Request::Destroy => {
                 let id = resource.id();
-                state
-                    .text_input
-                    .clients
-                    .retain(|ti| ti.resource.id() != id);
+                state.text_input.clients.retain(|ti| ti.resource.id() != id);
             }
             _ => {}
         }
     }
 
-    fn destroyed(
-        state: &mut Self,
-        _client: ClientId,
-        resource: &ZwpTextInputV3,
-        _data: &(),
-    ) {
+    fn destroyed(state: &mut Self, _client: ClientId, resource: &ZwpTextInputV3, _data: &()) {
         let id = resource.id();
-        state
-            .text_input
-            .clients
-            .retain(|ti| ti.resource.id() != id);
+        state.text_input.clients.retain(|ti| ti.resource.id() != id);
     }
 }

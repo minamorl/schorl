@@ -216,8 +216,10 @@ impl WindowAtlas {
             // Half-texel inset keeps bilinear & mipmap sampling strictly inside the window.
             let u0 = (dst_x as f32 + 0.5) / self.width as f32;
             let v0 = (dst_y as f32 + 0.5) / self.height as f32;
-            let u1 = (dst_x as f32 + copy_w as f32 - 0.5).max(dst_x as f32 + 0.5) / self.width as f32;
-            let v1 = (dst_y as f32 + copy_h as f32 - 0.5).max(dst_y as f32 + 0.5) / self.height as f32;
+            let u1 =
+                (dst_x as f32 + copy_w as f32 - 0.5).max(dst_x as f32 + 0.5) / self.width as f32;
+            let v1 =
+                (dst_y as f32 + copy_h as f32 - 0.5).max(dst_y as f32 + 0.5) / self.height as f32;
             self.slots.insert(
                 id.clone(),
                 AtlasSlot {
@@ -348,7 +350,10 @@ fn blit_window_to_yuv420p(
     }
 
     let is_bgra = matches!(src.format, PixelFormat::Argb8888 | PixelFormat::Xrgb8888);
-    let one_to_one = cw <= src.width && ch <= src.height && (cw == (src.width & !1)) && (ch == (src.height & !1));
+    let one_to_one = cw <= src.width
+        && ch <= src.height
+        && (cw == (src.width & !1))
+        && (ch == (src.height & !1));
 
     if one_to_one {
         let src_stride = src.stride as usize;
@@ -376,17 +381,33 @@ fn blit_window_to_yuv420p(
                 let p1 = p0 + 4;
                 let (r00, g00, b00, r01, g01, b01, r10, g10, b10, r11, g11, b11) = if is_bgra {
                     (
-                        src_r0[p0 + 2] as i32, src_r0[p0 + 1] as i32, src_r0[p0] as i32,
-                        src_r0[p1 + 2] as i32, src_r0[p1 + 1] as i32, src_r0[p1] as i32,
-                        src_r1[p0 + 2] as i32, src_r1[p0 + 1] as i32, src_r1[p0] as i32,
-                        src_r1[p1 + 2] as i32, src_r1[p1 + 1] as i32, src_r1[p1] as i32,
+                        src_r0[p0 + 2] as i32,
+                        src_r0[p0 + 1] as i32,
+                        src_r0[p0] as i32,
+                        src_r0[p1 + 2] as i32,
+                        src_r0[p1 + 1] as i32,
+                        src_r0[p1] as i32,
+                        src_r1[p0 + 2] as i32,
+                        src_r1[p0 + 1] as i32,
+                        src_r1[p0] as i32,
+                        src_r1[p1 + 2] as i32,
+                        src_r1[p1 + 1] as i32,
+                        src_r1[p1] as i32,
                     )
                 } else {
                     (
-                        src_r0[p0] as i32, src_r0[p0 + 1] as i32, src_r0[p0 + 2] as i32,
-                        src_r0[p1] as i32, src_r0[p1 + 1] as i32, src_r0[p1 + 2] as i32,
-                        src_r1[p0] as i32, src_r1[p0 + 1] as i32, src_r1[p0 + 2] as i32,
-                        src_r1[p1] as i32, src_r1[p1 + 1] as i32, src_r1[p1 + 2] as i32,
+                        src_r0[p0] as i32,
+                        src_r0[p0 + 1] as i32,
+                        src_r0[p0 + 2] as i32,
+                        src_r0[p1] as i32,
+                        src_r0[p1 + 1] as i32,
+                        src_r0[p1 + 2] as i32,
+                        src_r1[p0] as i32,
+                        src_r1[p0 + 1] as i32,
+                        src_r1[p0 + 2] as i32,
+                        src_r1[p1] as i32,
+                        src_r1[p1 + 1] as i32,
+                        src_r1[p1 + 2] as i32,
                     )
                 };
 

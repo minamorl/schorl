@@ -514,6 +514,7 @@ void renderLoop() {
     jmethodID midController = env->GetMethodID(actCls, "onControllerState", "(IIFFFFFFFFFFFF)V");
     jmethodID midTelemetry = env->GetMethodID(actCls, "onClientTelemetry", "(FFI)V");
     jmethodID midHeadPose = env->GetMethodID(actCls, "onHeadPose", "(FFFFFFF)V");
+    jmethodID midXrAvailability = env->GetMethodID(actCls, "onXrAvailability", "(Z)V");
 
     // 1. Initialize EGL + OpenGL ES 3.2 pbuffer context
     EGLDisplay eglDisplay = eglGetDisplay(EGL_DEFAULT_DISPLAY);
@@ -577,6 +578,10 @@ void renderLoop() {
     if (hasRefreshRate) {
         enabledExts.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
     }
+    const bool hasPresenceExtension = hasExt(XR_EXT_USER_PRESENCE_EXTENSION_NAME);
+    if (hasPresenceExtension) {
+        enabledExts.push_back(XR_EXT_USER_PRESENCE_EXTENSION_NAME);
+    }
 
     XrInstanceCreateInfo instInfo{XR_TYPE_INSTANCE_CREATE_INFO};
     std::strncpy(instInfo.applicationInfo.applicationName, "SchorlNativeXR", XR_MAX_APPLICATION_NAME_SIZE - 1);
@@ -604,6 +609,14 @@ void renderLoop() {
         xrDestroyInstance(instance);
         g_vm->DetachCurrentThread();
         return;
+    }
+
+    bool supportsPresence = false;
+    if (hasPresenceExtension) {
+        XrSystemUserPresencePropertiesEXT presence{XR_TYPE_SYSTEM_USER_PRESENCE_PROPERTIES_EXT};
+        XrSystemProperties properties{XR_TYPE_SYSTEM_PROPERTIES, &presence};
+        supportsPresence = XR_SUCCEEDED(xrGetSystemProperties(instance, systemId, &properties))
+            && presence.supportsUserPresence == XR_TRUE;
     }
 
     // Mandatory OpenGLES graphics requirements query
@@ -852,12 +865,28 @@ void renderLoop() {
         tStart - std::chrono::seconds(10)
     };
 
+    bool userPresent = !supportsPresence;
+    bool streaming = false;
+    auto updateAvailability = [&]() {
+        const bool visible = sessionState == XR_SESSION_STATE_FOCUSED
+            || (supportsPresence && sessionState == XR_SESSION_STATE_VISIBLE);
+        const bool available = g_running.load() && sessionRunning && visible && userPresent;
+        if (streaming != available) {
+            streaming = available;
+            env->CallVoidMethod(g_activity, midXrAvailability, available ? JNI_TRUE : JNI_FALSE);
+        }
+    };
+
     while (g_running.load()) {
         // Poll OpenXR lifecycle events
         XrEventDataBuffer ev{XR_TYPE_EVENT_DATA_BUFFER};
         while (xrPollEvent(instance, &ev) == XR_SUCCESS) {
             if (ev.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
                 auto* sc = reinterpret_cast<XrEventDataSessionStateChanged*>(&ev);
+                if (sc->session != session) {
+                    ev = {XR_TYPE_EVENT_DATA_BUFFER};
+                    continue;
+                }
                 sessionState = sc->state;
                 LOGI("OpenXR session state -> %d", sessionState);
                 if (sessionState == XR_SESSION_STATE_READY) {
@@ -868,11 +897,18 @@ void renderLoop() {
                     }
                 } else if (sessionState == XR_SESSION_STATE_STOPPING) {
                     sessionRunning = false;
+                    userPresent = !supportsPresence;
                     xrEndSession(session);
                 } else if (sessionState == XR_SESSION_STATE_EXITING || sessionState == XR_SESSION_STATE_LOSS_PENDING) {
                     g_running.store(false);
                 }
+            } else if (supportsPresence && ev.type == XR_TYPE_EVENT_DATA_USER_PRESENCE_CHANGED_EXT) {
+                const auto* presence = reinterpret_cast<const XrEventDataUserPresenceChangedEXT*>(&ev);
+                if (presence->session == session) {
+                    userPresent = presence->isUserPresent == XR_TRUE;
+                }
             }
+            updateAvailability();
             ev = {XR_TYPE_EVENT_DATA_BUFFER};
         }
 
@@ -1298,6 +1334,7 @@ void renderLoop() {
     eglDestroySurface(eglDisplay, eglSurface);
     eglDestroyContext(eglDisplay, eglContext);
     eglTerminate(eglDisplay);
+    updateAvailability();
     g_vm->DetachCurrentThread();
 }
 

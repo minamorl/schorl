@@ -377,8 +377,9 @@ impl PersistentShmBuffer {
         stride: u32,
         format: wl_shm::Format,
     ) -> io::Result<Self> {
-        let is_bgra = shm_format_is_bgra(format)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unsupported wl_shm format"))?;
+        let is_bgra = shm_format_is_bgra(format).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "unsupported wl_shm format")
+        })?;
         let size = (stride as usize)
             .checked_mul(height as usize)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "shm size overflow"))?;
@@ -703,8 +704,8 @@ impl MirrorOutputCapture {
                 "invalid capture dimensions {w}x{h}"
             )));
         }
-        let fmt = pick_best_shm_format(&self.state.ext_constraints.shm_formats).ok_or_else(
-            || {
+        let fmt =
+            pick_best_shm_format(&self.state.ext_constraints.shm_formats).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::Unsupported,
                     format!(
@@ -712,9 +713,10 @@ impl MirrorOutputCapture {
                         self.state.ext_constraints.shm_formats
                     ),
                 )
-            },
-        )?;
-        let stride = w.checked_mul(4).ok_or_else(|| io::Error::other("stride overflow"))?;
+            })?;
+        let stride = w
+            .checked_mul(4)
+            .ok_or_else(|| io::Error::other("stride overflow"))?;
         let reallocated = !self
             .shm_buf
             .as_ref()
@@ -783,9 +785,13 @@ impl MirrorOutputCapture {
         }
 
         let deadline = Instant::now() + timeout;
-        let completed = pump_queue_until(&self.conn, &mut self.queue, &mut self.state, deadline, |s| {
-            s.ext_frame.ready || s.ext_frame.failed.is_some() || s.ext_constraints.stopped
-        })?;
+        let completed = pump_queue_until(
+            &self.conn,
+            &mut self.queue,
+            &mut self.state,
+            deadline,
+            |s| s.ext_frame.ready || s.ext_frame.failed.is_some() || s.ext_constraints.stopped,
+        )?;
         if !completed {
             return Ok(None);
         }
@@ -906,9 +912,13 @@ impl MirrorOutputCapture {
                 unreachable!()
             };
 
-            let got_buf = pump_queue_until(&self.conn, &mut self.queue, &mut self.state, deadline, |s| {
-                s.wlr_frame.buffer_done || s.wlr_frame.failed
-            })?;
+            let got_buf = pump_queue_until(
+                &self.conn,
+                &mut self.queue,
+                &mut self.state,
+                deadline,
+                |s| s.wlr_frame.buffer_done || s.wlr_frame.failed,
+            )?;
             if !got_buf {
                 frame.destroy();
                 return Ok(None);
@@ -917,11 +927,9 @@ impl MirrorOutputCapture {
                 frame.destroy();
                 return Err(io::Error::other("wlr-screencopy refused capture"));
             }
-            let spec = self
-                .state
-                .wlr_frame
-                .shm
-                .ok_or_else(|| io::Error::other("wlr-screencopy offered no supported wl_shm format"))?;
+            let spec = self.state.wlr_frame.shm.ok_or_else(|| {
+                io::Error::other("wlr-screencopy offered no supported wl_shm format")
+            })?;
             let reallocated = !self
                 .shm_buf
                 .as_ref()
@@ -966,9 +974,13 @@ impl MirrorOutputCapture {
             }
         }
 
-        let completed = pump_queue_until(&self.conn, &mut self.queue, &mut self.state, deadline, |s| {
-            s.wlr_frame.ready || s.wlr_frame.failed
-        })?;
+        let completed = pump_queue_until(
+            &self.conn,
+            &mut self.queue,
+            &mut self.state,
+            deadline,
+            |s| s.wlr_frame.ready || s.wlr_frame.failed,
+        )?;
         if !completed {
             return Ok(None);
         }
@@ -1065,10 +1077,7 @@ pub fn select_output_name(requested: &str, available: &[String]) -> Option<Strin
         }
         return available.first().cloned();
     }
-    available
-        .iter()
-        .find(|n| n.as_str() == requested)
-        .cloned()
+    available.iter().find(|n| n.as_str() == requested).cloned()
 }
 
 /// Compute even output dimensions fitting `(src_w, src_h)` into `max_size`
@@ -1440,14 +1449,18 @@ pub fn convert_full_to_yuv420p(
                     for dx in (0..dw).step_by(2) {
                         let fx0 = (dx as u64) * scale_x_fp + (scale_x_fp >> 1);
                         let fx1 = ((dx + 1) as u64) * scale_x_fp + (scale_x_fp >> 1);
-                        let (r00, g00, b00) =
-                            sample_px_bilinear(src, stride, sw_i, sh_i, fx0, fy0, is_bgra, y_invert);
-                        let (r01, g01, b01) =
-                            sample_px_bilinear(src, stride, sw_i, sh_i, fx1, fy0, is_bgra, y_invert);
-                        let (r10, g10, b10) =
-                            sample_px_bilinear(src, stride, sw_i, sh_i, fx0, fy1, is_bgra, y_invert);
-                        let (r11, g11, b11) =
-                            sample_px_bilinear(src, stride, sw_i, sh_i, fx1, fy1, is_bgra, y_invert);
+                        let (r00, g00, b00) = sample_px_bilinear(
+                            src, stride, sw_i, sh_i, fx0, fy0, is_bgra, y_invert,
+                        );
+                        let (r01, g01, b01) = sample_px_bilinear(
+                            src, stride, sw_i, sh_i, fx1, fy0, is_bgra, y_invert,
+                        );
+                        let (r10, g10, b10) = sample_px_bilinear(
+                            src, stride, sw_i, sh_i, fx0, fy1, is_bgra, y_invert,
+                        );
+                        let (r11, g11, b11) = sample_px_bilinear(
+                            src, stride, sw_i, sh_i, fx1, fy1, is_bgra, y_invert,
+                        );
 
                         y_chunk[y0_off + dx] = rgb_to_y_bt709(r00, g00, b00);
                         y_chunk[y0_off + dx + 1] = rgb_to_y_bt709(r01, g01, b01);
@@ -1627,7 +1640,10 @@ mod tests {
         let mut yuv = vec![0u8; (dw * dh * 3 / 2) as usize];
         convert_full_to_yuv420p(&src, sw, sh, sw * 4, true, false, &mut yuv, dw, dh);
         assert_eq!(yuv[0], 235, "left half should remain BT.709 white");
-        assert_eq!(yuv[7], BT709_BLACK_Y, "right half should remain BT.709 black");
+        assert_eq!(
+            yuv[7], BT709_BLACK_Y,
+            "right half should remain BT.709 black"
+        );
         // Verify neutral chroma on monochrome content
         let y_len = (dw * dh) as usize;
         assert!(yuv[y_len..].iter().all(|&c| c == BT709_NEUTRAL_UV));
