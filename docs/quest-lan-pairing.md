@@ -9,41 +9,65 @@ video・input とも相互認証済みの peer 宛てだけ (spec `schorl-native
 
 構成要素:
 
-- **Schorl CA** — 専用の自己署名 CA。host と Quest の証明書はこれが発行する。
+- **Minamorl Home Root CA** — 家で一つの私設 root CA (machines repo の
+  `stacks/house-pki`。正本の鍵は nixos の credstore、控えは tau)。
+- **Schorl LAN Intermediate CA** — root から出た Schorl 専用の中間。host と
+  Quest の証明書はこれが発行する。
 - **host 証明書** — nixos の `SCHORL_TLS_CERT` / `SCHORL_TLS_KEY`。SAN に
-  `192.168.11.10` と host 名。
+  `192.168.11.10` と host 名。chain は [leaf, 中間, root]。
 - **Quest クライアント証明書 (PKCS#12)** — Android KeyChain へ入れる。
-  chain に CA を含む (`LanTls.kt` が chain ≥ 2 と自己署名 CA を検査する)。
+  chain に中間と root を含む (`LanTls.kt` が chain ≥ 2 と自己署名 root を検査する)。
 - **`schorl-lan.env`** — `SCHORL_TLS_CERT` / `SCHORL_TLS_KEY` /
-  `SCHORL_TLS_CLIENT_CA` の絶対パスを書いた EnvironmentFile。
+  `SCHORL_TLS_CLIENT_CA` (中間のみ) の絶対パスを書いた EnvironmentFile。
   `schorl-cockpit.sh up --lan-interface` に `SCHORL_TLS_ENV_FILE` で渡す。
+  host の LAN 受入は Schorl の中間にだけ信頼を置くので、範囲は Schorl の部分木に限られる。
 
-## 1. 証明書の発行
+## 1. 証明書の発行 (家の PKI から)
 
-秘密を repo に置かない。出力先は host の状態ディレクトリ
-(`~/.local/state/schorl/lan-tls/`)。
+家の私設証明書は **Minamorl Home Root CA** からだけ出す (machines repo の
+`stacks/house-pki`。2026-12-17「証明書は一箇所でまとめて管理したらどう」より)。
+Schorl はそこから出た **Schorl LAN Intermediate CA** を受ける:
+
+```sh
+# machines repo で (root)。中間を一度だけ発行し、実行時の材料を schorl の状態ディレクトリへ:
+sudo stacks/house-pki/house-pki.sh init-root
+sudo stacks/house-pki/house-pki.sh issue-intermediate schorl-lan 'Schorl LAN Intermediate CA' \
+    --runtime-copy ~/.local/state/schorl/lan-tls
+sudo chown minamorl:users ~/.local/state/schorl/lan-tls/schorl-lan-intermediate.key.pem
+```
+
+leaf (host と Quest クライアント) はこの repo のスクリプトから出す。秘密を repo に
+置かず、出力先は host の状態ディレクトリ (`~/.local/state/schorl/lan-tls/`):
 
 ```sh
 SCHORL_LAN_CLIENT_P12_PASSWORD='<導入パスワード>' \
 SCHORL_LAN_HOST_IP=192.168.11.10 SCHORL_LAN_HOST_NAME=nixos \
 SCHORL_LAN_CLIENT_NAME=schorl-quest \
+SCHORL_LAN_ROOT_CERT=/etc/house-pki/house-root-ca.crt \
+SCHORL_LAN_INTERMEDIATE_CERT=~/.local/state/schorl/lan-tls/schorl-lan-intermediate.crt \
+SCHORL_LAN_INTERMEDIATE_KEY=~/.local/state/schorl/lan-tls/schorl-lan-intermediate.key.pem \
 scripts/make-quest-lan-tls.sh ~/.local/state/schorl/lan-tls
 ```
 
-スクリプトの検証項目: chain の verify、SAN・EKU、PKCS#12 の中身 (client + CA)、
-鍵と証明書の一致、すべてのファイルを 0600。PKCS#12 は Android 12 (Quest 3) 向けに
-`-legacy` (PBES1/3DES) で出す。legacy provider が無い環境では既定形式へ落ちる。
+chain の形: `SCHORL_TLS_CERT` は [host leaf, 中間, root] の 3 枚。Quest の PKCS#12
+も [client leaf, 中間, root]。Quest 側のアプリ (LanTls) は chain の最後の自己署名
+root を錨にする。host 側の `SCHORL_TLS_CLIENT_CA` は**中間だけ**なので、LAN への
+受入は Schorl の部分木に限られる。
+
+スクリプトの検証項目: chain の verify、SAN・EKU、PKCS#12 の中身 (3 枚と最後が
+自己署名 root)、鍵と証明書の一致、すべてのファイルを 0600。PKCS#12 は Android 12
+(Quest 3) 向けに `-legacy` (PBES1/3DES) で出す。`SCHORL_LAN_INTERMEDIATE_*` を
+渡さなければ試験用の単独 CA を作る (CI はこちらで回す)。
 
 ## 2. 正本を credstore へ (root)
 
-発行済みの秘密 (CA 鍵・host 鍵・クライアント PKCS#12・導入パスワード) は、APK 署名鍵
-(`schorl-quest-signing.jks`) と同じ方式で各 host の systemd 暗号化資格情報へ。
-暗号化は各 host の鍵で個別に行い、秘密をそのまま転送しない。名前は英数と `-`/`_` だけ。
+秘密は、APK 署名鍵 (`schorl-quest-signing.jks`) と同じ方式で各 host の systemd
+暗号化資格情報へ。暗号化は各 host の鍵で個別に行い、秘密をそのまま転送しない。
+名前は英数と `-`/`_` だけ。root・中間の鍵の正本は `stacks/house-pki` の手順で入る
+(`house-root-key`・`schorl-lan-intermediate-key`)。この repo の分は:
 
 ```sh
 cd ~/.local/state/schorl/lan-tls
-sudo systemd-creds encrypt --name=schorl-lan-ca-key ca.key.pem \
-  /etc/credstore.encrypted/schorl-lan-ca-key.creds
 sudo systemd-creds encrypt --name=schorl-lan-host-key host.key.pem \
   /etc/credstore.encrypted/schorl-lan-host-key.creds
 sudo systemd-creds encrypt --name=schorl-lan-quest-client-p12 quest-client.p12 \
@@ -57,8 +81,8 @@ tau (控え) は秘密を tau へ送ってから tau 上で同じ `systemd-creds
 host 鍵で行う。復元の確認:
 
 ```sh
-sudo systemd-creds decrypt --name=schorl-lan-ca-key \
-  /etc/credstore.encrypted/schorl-lan-ca-key.creds | sha256sum   # ca.key.pem と一致
+sudo systemd-creds decrypt --name=schorl-lan-host-key \
+  /etc/credstore.encrypted/schorl-lan-host-key.creds | sha256sum   # host.key.pem と一致
 ```
 
 導入パスワードは credstore と結衣の受け渡しでのみ扱い、repo・文書には書かない。
