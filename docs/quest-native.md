@@ -51,7 +51,7 @@ scripts/run-quest-native.sh
     scripts/schorl-cockpit.sh down
     ```
 - **USB ↔ Wi-Fi シームレス接続**:
-  - ホストが `--bind 0.0.0.0:27189` で起動すると LAN UDP `27190` へ自動検出ビーコンを送出します。
+  - ホストが `--bind 192.168.11.10:27189` + `--lan-interface enp4s0` で起動すると LAN UDP `27190` へ自動検出ビーコンを送出します (`0.0.0.0` は拒否・指定インタフェースの IPv4 とポートが必要)。LAN は TLS 1.3 の相互認証のみで、`SCHORL_TLS_CERT` / `SCHORL_TLS_KEY` / `SCHORL_TLS_CLIENT_CA` が要る。証明書の発行と手順は [quest-lan-pairing.md](quest-lan-pairing.md)。
   - Quest 3 アプリは起動時にまず `127.0.0.1:27189`（USB `adb reverse`）へ接続を試み、未接続なら保存済み LAN IP / UDP 自動検出へ自動フォールバックします（LAN から TCP `27189` への着信許可が必要）。
 - 旧マルチウィンドウ nested compositor モードを使いたい場合は `SCHORL_MODE=compositor scripts/run-quest-native.sh` を指定します。
 

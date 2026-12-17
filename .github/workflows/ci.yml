@@ -25,6 +25,10 @@ jobs:
           export PATH="$JAVA_HOME/bin:$PATH"
           bash scripts/test-quest-apk-signing.sh
 
+      - name: Check LAN TLS issuance with throwaway keys
+        run: |
+          bash scripts/test-quest-lan-tls.sh
+
   rust:
     name: Rust checks
     runs-on: ubuntu-latest
