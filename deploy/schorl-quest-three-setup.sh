@@ -9,17 +9,22 @@
 #      placement on every run so restarts converge to the same layout.
 #   3. Best-effort: restore `adb reverse tcp:27189 tcp:27189` (a Quest
 #      reboot drops it). A missing/unresponsive adb never fails setup.
+#      The Quest is always addressed by serial: more than one adb device
+#      is attached to this host, and a serial-less `adb reverse` fails
+#      with "more than one device/emulator".
 #
 # Display-side failures (no Hyprland socket, hyprctl errors) exit 1 so
 # systemd marks the unit failed instead of streaming to a wrong layout.
 #
-# Test hooks: SCHORL_HYPRCTL and SCHORL_ADB override the binaries used.
+# Test hooks: SCHORL_HYPRCTL and SCHORL_ADB override the binaries used;
+# SCHORL_QUEST_SERIAL overrides the Quest serial.
 set -u
 
 XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export XDG_RUNTIME_DIR
 
 HYPRCTL="${SCHORL_HYPRCTL:-hyprctl}"
+QUEST_SERIAL="${SCHORL_QUEST_SERIAL:-2G0YC5ZG5V0BVF}"
 
 log() { echo "[schorl-quest-three-setup] $*"; }
 die() { echo "[schorl-quest-three-setup] ERROR: $*" >&2; exit 1; }
@@ -86,14 +91,14 @@ find_adb() {
 ADB_BIN="$(find_adb || true)"
 if [ -z "$ADB_BIN" ]; then
   log "adb not found; skipping adb reverse (best-effort)"
-elif "$ADB_BIN" devices 2>/dev/null | grep -qE '^[[:alnum:]][^[:space:]]*[[:space:]]+device$'; then
-  if "$ADB_BIN" reverse tcp:27189 tcp:27189; then
-    log "adb reverse tcp:27189 tcp:27189 restored via $ADB_BIN"
+elif "$ADB_BIN" -s "$QUEST_SERIAL" get-state >/dev/null 2>&1; then
+  if "$ADB_BIN" -s "$QUEST_SERIAL" reverse tcp:27189 tcp:27189; then
+    log "adb -s $QUEST_SERIAL reverse tcp:27189 tcp:27189 restored via $ADB_BIN"
   else
-    log "adb reverse failed (best-effort, continuing)"
+    log "adb reverse for $QUEST_SERIAL failed (best-effort, continuing)"
   fi
 else
-  log "no responsive adb device; skipping adb reverse (best-effort)"
+  log "Quest $QUEST_SERIAL not responsive via adb; skipping adb reverse (best-effort)"
 fi
 
 log "setup complete"

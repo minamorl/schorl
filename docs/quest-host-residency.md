@@ -19,8 +19,13 @@ intentional.
 | File | Role |
 | --- | --- |
 | `deploy/schorl-quest-three.service` | systemd user unit for the streamer. Copied to `~/.config/systemd/user/`. |
-| `deploy/schorl-quest-three-setup.sh` | `ExecStartPre`: waits for Hyprland, creates/configures the headless outputs idempotently, restores `adb reverse` best-effort. Referenced from the unit by its absolute path in the main checkout: `/home/minamorl/repos/schorl/deploy/schorl-quest-three-setup.sh`. |
+| `deploy/schorl-quest-three-setup.sh` | `ExecStartPre`: waits for Hyprland, creates/configures the headless outputs idempotently, restores `adb reverse` best-effort. Copied to `/home/minamorl/.local/state/schorl/schorl-quest-three-setup.sh`, which is the path the unit references. |
 | `/home/minamorl/.local/state/schorl/schorl-native-current` | Stable symlink to the streamer binary (not in git). Point it at a new build to upgrade; the unit does not change. |
+
+This repository is the source of the declaration; the runtime artifacts
+are the copies under `~/.config/systemd/user/` and
+`~/.local/state/schorl/`. Editing the repo files alone changes nothing at
+runtime — re-copy them (see "Applying") after any change.
 
 Stream parameters (unchanged from the transient unit): bind
 `192.168.11.10:27189` on `enp4s0`, x264, QP 12, packed 3840x1440,
@@ -64,12 +69,16 @@ Do this while the transient unit is still running; nothing here disturbs it.
 
 ```sh
 # 1. Point the stable symlink at the currently verified build (f8d49866)
-ln -s /home/minamorl/.local/state/cc/schorl-cursor-20261218/schorl-native-cursor-overlay-f8d49866 \
+#    (ln -sf, so re-running this step is idempotent)
+ln -sf /home/minamorl/.local/state/cc/schorl-cursor-20261218/schorl-native-cursor-overlay-f8d49866 \
       ~/.local/state/schorl/schorl-native-current
 
-# 2. Install the unit (the setup script is referenced in place from this repo)
+# 2. Install the runtime copies: the unit into the user unit directory and
+#    the setup script into the state directory the unit's ExecStartPre
+#    points at. Both copies are required; the repo files alone do not run.
 cp deploy/schorl-quest-three.service ~/.config/systemd/user/
-chmod +x deploy/schorl-quest-three-setup.sh
+cp deploy/schorl-quest-three-setup.sh ~/.local/state/schorl/schorl-quest-three-setup.sh
+chmod +x ~/.local/state/schorl/schorl-quest-three-setup.sh
 
 # 3. Reload and enable (takes effect at the next graphical session / switch-over)
 systemctl --user daemon-reload
@@ -126,9 +135,13 @@ reboot-free re-run the original launch command. Verify with
 
 ## logcat capture
 
-Yui already runs a persistent capture as the user unit
+Yui runs a logcat capture as the user unit
 `quest-logcat-capture.service`: rotated stream files (20 MB splits) under
-`~/.local/state/schorl/quest-logcat/stream/`. The log covering the freeze
+`~/.local/state/schorl/quest-logcat/stream/`. Note that this unit is
+**transient, not persistent** (its FragmentPath is under
+`/run/user/1000/systemd/transient/`): it disappears on reboot or when the
+user session ends, and Yui starts it again each time. Making the capture
+itself persistent is future work. The log covering the freeze
 after the 2026-12-19 reboot was saved to
 `~/.local/state/schorl/quest-logcat/freeze-20261219-0031-005100.log`.
 
@@ -142,12 +155,18 @@ ADB=$(ls -d /nix/store/*-android-tools-*/bin/adb 2>/dev/null | head -1)
 ```
 
 Note: rebooting the Quest drops `adb reverse tcp:27189 tcp:27189`.
-Restart `schorl-quest-three.service` (its setup script restores the
-reverse when a device responds) or re-run the reverse by hand:
+Always address the Quest by serial — more than one adb device is attached
+to this host, and a serial-less `adb reverse` fails with
+"more than one device/emulator". At present (the persistent unit is not
+installed yet) restore the reverse by hand:
 
 ```sh
-"$ADB" reverse tcp:27189 tcp:27189
+"$ADB" -s 2G0YC5ZG5V0BVF reverse tcp:27189 tcp:27189
 ```
+
+Once the residency in this document has been applied, restarting
+`schorl-quest-three.service` also restores it: its setup script runs the
+same serial-addressed reverse when the Quest responds.
 
 A short copy of just this section also lives on the host at
 `~/.local/state/schorl/quest-logcat/README-capture.md` so it can be read
