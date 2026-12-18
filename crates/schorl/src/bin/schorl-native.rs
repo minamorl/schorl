@@ -58,6 +58,7 @@ use schorl::native_encoder::{
     EncodeFrameStamp, EncoderBackend, EncoderOptions, NativeH264Encoder, PipelinedEncoderEvent,
     PipelinedH264Encoder, is_touchdeck_vcn_active,
 };
+use schorl::native_host_cursor::{self, HyprCursorTracker};
 use schorl::native_input::{NativeHostInput, NativeHostInputEvent};
 use schorl::native_lan::{NativeListener, NativeStream};
 use schorl::native_mirror::MirrorOutputCapture;
@@ -137,6 +138,26 @@ struct Config {
     on_disconnect_cmd: Option<String>,
     on_reconnect_cmd: Option<String>,
     disconnect_restore_secs: u64,
+    cursor_mode: CursorMode,
+    cursor_trace: bool,
+}
+
+/// How the mirror delivers the host OS cursor to the Quest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CursorMode {
+    /// Compositor paints the cursor into the captured video (legacy default).
+    Baked,
+    /// Capture without cursor; send Hyprland cursor position as `MSG_HOST_CURSOR`.
+    Overlay,
+}
+
+impl CursorMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Baked => "baked",
+            Self::Overlay => "overlay",
+        }
+    }
 }
 
 impl Default for Config {
@@ -171,6 +192,8 @@ impl Default for Config {
             on_disconnect_cmd: None,
             on_reconnect_cmd: None,
             disconnect_restore_secs: DEFAULT_DISCONNECT_RESTORE_SECS,
+            cursor_mode: CursorMode::Baked,
+            cursor_trace: true,
         }
     }
 }
@@ -362,6 +385,22 @@ where
                     .parse::<u64>()
                     .map_err(|_| "invalid --disconnect-restore-secs value")?;
             }
+            "--cursor-mode" => {
+                cfg.cursor_mode = match args
+                    .next()
+                    .ok_or("--cursor-mode requires baked|overlay")?
+                    .as_str()
+                {
+                    "baked" => CursorMode::Baked,
+                    "overlay" => CursorMode::Overlay,
+                    other => {
+                        return Err(format!(
+                            "unknown --cursor-mode '{other}' (use baked|overlay)"
+                        ));
+                    }
+                };
+            }
+            "--no-cursor-trace" => cfg.cursor_trace = false,
             "--ctl-sock" => {
                 cfg.ctl_sock = PathBuf::from(args.next().ok_or("--ctl-sock requires a path")?);
             }
@@ -400,6 +439,7 @@ where
                      [--panel-width 2.35] [--panel-distance 1.45] [--max-size WxH|native] \
                      [--discovery-port 27190 | --no-discovery] \
                      [--on-disconnect-cmd CMD] [--on-reconnect-cmd CMD] [--disconnect-restore-secs 15] \
+                     [--cursor-mode baked|overlay] [--no-cursor-trace] \
                      [--ctl-sock PATH] [--ctl <{CTL_HELP}>] \
                      [--atlas 3840x2160] [--window-size 1600x1000] [--exec 'foot'] [-- cmd args...]\n\
                      LAN requires the interface IPv4 address in --bind and PEM paths in \
@@ -528,6 +568,7 @@ enum OutboundControl {
         u: f32,
         v: f32,
         flags: u32,
+        trace: Option<CursorTrace>,
     },
 }
 
@@ -540,6 +581,16 @@ struct OutboundVideo {
     annex_b: Vec<u8>,
     capture_ready_at: Instant,
     is_tail_flush: bool,
+    cursor_trace: Option<CursorTrace>,
+}
+
+/// Cursor-path timing mark: when the tracker saw a cursor change, and on which
+/// output. Resolved when the packet (overlay) or the first video frame that
+/// captured it (baked) finishes writing to the Quest socket.
+#[derive(Debug, Clone)]
+struct CursorTrace {
+    detected_at: Instant,
+    output: Arc<str>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -558,6 +609,15 @@ fn signal_wakeup(notify: &Arc<(Mutex<u64>, Condvar)>) {
     notify.1.notify_one();
 }
 
+/// Resolve a cursor timing mark at socket-write completion.
+fn record_cursor_trace(state: &Mutex<ClientTxState>, trace: Option<CursorTrace>) {
+    if let Some(t) = trace {
+        let ms = t.detected_at.elapsed().as_secs_f32() * 1000.0;
+        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+        g.cursor_samples.push((t.output, ms));
+    }
+}
+
 struct ClientTxState {
     control: VecDeque<OutboundControl>,
     video: VecDeque<OutboundVideo>,
@@ -568,6 +628,7 @@ struct ClientTxState {
     sum_send_ms: f64,
     sum_e2e_host_ms: f64,
     e2e_samples: u64,
+    cursor_samples: Vec<(Arc<str>, f32)>,
     tx_notify: Option<Arc<(Mutex<u64>, Condvar)>>,
 }
 
@@ -612,6 +673,7 @@ impl ConnectedClient {
                 sum_send_ms: 0.0,
                 sum_e2e_host_ms: 0.0,
                 e2e_samples: 0,
+                cursor_samples: Vec::new(),
                 tx_notify: None,
             }),
             Condvar::new(),
@@ -664,7 +726,9 @@ impl ConnectedClient {
                                     u,
                                     v,
                                     flags,
-                                } => write_host_cursor(&mut writer, window_id, u, v, flags),
+                                    trace,
+                                } => write_host_cursor(&mut writer, window_id, u, v, flags)
+                                    .inspect(|()| record_cursor_trace(&tx_state_bg.0, trace)),
                             };
                             if let Err(e) = res {
                                 let notify = {
@@ -712,6 +776,11 @@ impl ConnectedClient {
                                             * 1000.0;
                                         g.sum_e2e_host_ms += e2e_ms;
                                         g.e2e_samples += 1;
+                                    }
+                                    if let Some(t) = vid.cursor_trace {
+                                        let ms = done_at.saturating_duration_since(t.detected_at);
+                                        g.cursor_samples
+                                            .push((t.output, ms.as_secs_f32() * 1000.0));
                                     }
                                 }
                                 Err(e) => {
@@ -782,7 +851,54 @@ impl ConnectedClient {
             u,
             v,
             flags,
+            trace: None,
         })
+    }
+
+    /// Queue a cursor state, replacing any still-unsent cursor packet so a
+    /// TX stall never replays stale positions. The oldest unsent trace wins:
+    /// the latency sample then measures from the earliest undelivered change.
+    fn send_host_cursor_latest(
+        &self,
+        window_id: u32,
+        u: f32,
+        v: f32,
+        flags: u32,
+        trace: Option<CursorTrace>,
+    ) -> io::Result<()> {
+        {
+            let mut g = self.tx_state.0.lock().unwrap_or_else(|e| e.into_inner());
+            if !g.closed
+                && let Some(OutboundControl::HostCursor {
+                    window_id: w,
+                    u: qu,
+                    v: qv,
+                    flags: f,
+                    trace: qt,
+                }) = g
+                    .control
+                    .iter_mut()
+                    .find(|c| matches!(c, OutboundControl::HostCursor { .. }))
+            {
+                (*w, *qu, *qv, *f) = (window_id, u, v, flags);
+                if qt.is_none() {
+                    *qt = trace;
+                }
+                return Ok(());
+            }
+        }
+        self.push_control(OutboundControl::HostCursor {
+            window_id,
+            u,
+            v,
+            flags,
+            trace,
+        })
+    }
+
+    fn take_cursor_samples(&self) -> Vec<(Arc<str>, f32)> {
+        let mut g = self.tx_state.0.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut g.cursor_samples)
     }
 
     fn push_control(&self, ctrl: OutboundControl) -> io::Result<()> {
@@ -1471,19 +1587,22 @@ impl MirrorCaptureWorker {
         shared: Arc<Mutex<MirrorSharedFrame>>,
         active: Arc<AtomicBool>,
         frame_notify: Arc<(Mutex<u64>, Condvar)>,
+        cursor: CursorMode,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let thread_name = format!("schorl-cap-{}", requested_output);
+        let paint_cursor = cursor == CursorMode::Baked;
         let worker_fn = move || {
             let mut staging_yuv: Vec<u8> = Vec::new();
             while !stop_bg.load(Ordering::Relaxed) {
-                match MirrorOutputCapture::connect(&requested_output, max_size, true) {
+                match MirrorOutputCapture::connect(&requested_output, max_size, paint_cursor) {
                     Ok(mut cap) => {
                         let out_name = cap.output_name().to_owned();
                         let backend_name = cap.backend_kind().as_str().to_owned();
                         eprintln!(
-                            "[schorl-native] mirror capture connected: output={out_name} backend={backend_name} cursor=baked max_size={max_size:?}"
+                            "[schorl-native] mirror capture connected: output={out_name} backend={backend_name} cursor={} max_size={max_size:?}",
+                            cursor.as_str()
                         );
                         if let Ok(mut g) = shared.lock() {
                             g.output_name = out_name.clone();
@@ -1585,6 +1704,7 @@ impl Drop for MirrorCaptureWorker {
 
 struct MirrorPanelRuntime {
     window_id: u32,
+    cursor: CursorMode,
     requested_output: String,
     active_max_size: Option<(u32, u32)>,
     shared: Arc<Mutex<MirrorSharedFrame>>,
@@ -1610,6 +1730,7 @@ impl MirrorPanelRuntime {
         enabled: bool,
         capture_active: &Arc<AtomicBool>,
         frame_notify: &Arc<(Mutex<u64>, Condvar)>,
+        cursor: CursorMode,
     ) -> Self {
         let shared = Arc::new(Mutex::new(MirrorSharedFrame {
             output_name: output.clone(),
@@ -1622,10 +1743,12 @@ impl MirrorPanelRuntime {
                 Arc::clone(&shared),
                 Arc::clone(capture_active),
                 Arc::clone(frame_notify),
+                cursor,
             )
         });
         Self {
             window_id,
+            cursor,
             requested_output: output,
             active_max_size: max_size,
             shared,
@@ -1684,6 +1807,7 @@ impl MirrorPanelRuntime {
                 Arc::clone(&self.shared),
                 Arc::clone(capture_active),
                 Arc::clone(frame_notify),
+                self.cursor,
             ));
             return true;
         }
@@ -1706,6 +1830,7 @@ fn sync_mirror_topology(
     capture_active: &Arc<AtomicBool>,
     frame_notify: &Arc<(Mutex<u64>, Condvar)>,
     panel_count_atomic: &Arc<AtomicUsize>,
+    cursor: CursorMode,
 ) -> bool {
     let enabled_indices = layout.enabled_indices();
     let enabled_roles: Vec<PanelRole> = enabled_indices
@@ -1763,6 +1888,7 @@ fn sync_mirror_topology(
                 panel.enabled,
                 capture_active,
                 frame_notify,
+                cursor,
             ));
             restarted_any = true;
         }
@@ -1976,6 +2102,39 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
     let capture_active = Arc::new(AtomicBool::new(false));
     let frame_notify = Arc::new((Mutex::new(0u64), Condvar::new()));
     let panel_count_atomic = Arc::new(AtomicUsize::new(layout.enabled_count()));
+
+    // Hyprland cursor tracker: drives the overlay, and also times the baked
+    // path so both modes are measured by the same tool. Overlay without a
+    // working tracker would show no cursor at all, so it falls back to baked.
+    let cursor_tracker = if cfg.cursor_mode == CursorMode::Overlay || cfg.cursor_trace {
+        let notify = Arc::clone(&frame_notify);
+        match native_host_cursor::discover_socket_from_env()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no Hyprland IPC socket"))
+            .and_then(|sock| {
+                eprintln!("[schorl-native] hyprland cursor IPC: {}", sock.display());
+                HyprCursorTracker::spawn(sock, native_host_cursor::DEFAULT_POLL_PERIOD, move || {
+                    signal_wakeup(&notify)
+                })
+            }) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                eprintln!("[schorl-native] hyprland cursor tracker unavailable ({e})");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let cursor_mode = match (cfg.cursor_mode, cursor_tracker.is_some()) {
+        (CursorMode::Overlay, false) => {
+            eprintln!(
+                "[schorl-native] cursor overlay needs the Hyprland tracker; using baked cursor"
+            );
+            CursorMode::Baked
+        }
+        (mode, _) => mode,
+    };
+
     let mut runtimes: Vec<MirrorPanelRuntime> = Vec::new();
     sync_mirror_topology(
         &layout,
@@ -1984,6 +2143,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
         &capture_active,
         &frame_notify,
         &panel_count_atomic,
+        cursor_mode,
     );
 
     // Wait briefly for initial frame(s) so single-panel encoder starts at exact output resolution.
@@ -2008,11 +2168,13 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
 
     let local_addr = listener.local_addr()?;
     eprintln!(
-        "[schorl-native] MIRROR MODE listening on tcp://{local_addr} (panels={}, preset={}, res_mode={}, target_fps={})",
+        "[schorl-native] MIRROR MODE listening on tcp://{local_addr} (panels={}, preset={}, res_mode={}, target_fps={}, cursor={}, cursor_trace={})",
         layout.enabled_count(),
         layout.preset.as_str(),
         layout.resolution_mode.as_str(),
         cfg.target_fps,
+        cursor_mode.as_str(),
+        cursor_tracker.is_some(),
     );
 
     let _discovery_beacon = if let (Some(dport), Some(interface), SocketAddr::V4(address)) =
@@ -2105,6 +2267,17 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
         ..HostPerfSnapshot::default()
     };
 
+    // Host cursor path. Overlay: last packet sent. Baked: a timing mark moves
+    // pending (no capture yet) -> framed (captured, not submitted) ->
+    // submitted (awaiting its encoded AU) -> attached to the OutboundVideo.
+    let mut cursor_seen_seq: u64 = 0;
+    let mut cursor_sent: Option<(u32, f32, f32, u32)> = None;
+    let mut cursor_recheck_at = Instant::now();
+    let mut cursor_detected: Vec<(Arc<str>, u32)> = Vec::new();
+    let mut baked_pending: Option<CursorTrace> = None;
+    let mut baked_framed: Option<CursorTrace> = None;
+    let mut baked_submitted: VecDeque<(Instant, CursorTrace)> = VecDeque::new();
+
     loop {
         let loop_notify_epoch = *frame_notify.0.lock().unwrap_or_else(|e| e.into_inner());
         atlas_ring.reclaim_from(&encoder);
@@ -2151,6 +2324,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                                 &capture_active,
                                 &frame_notify,
                                 &panel_count_atomic,
+                                cursor_mode,
                             ) {
                                 atlas_ring.bump_layout_epoch();
                             }
@@ -2190,6 +2364,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                                 &capture_active,
                                 &frame_notify,
                                 &panel_count_atomic,
+                                cursor_mode,
                             ) {
                                 atlas_ring.bump_layout_epoch();
                             }
@@ -2208,6 +2383,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                                 &capture_active,
                                 &frame_notify,
                                 &panel_count_atomic,
+                                cursor_mode,
                             ) {
                                 atlas_ring.bump_layout_epoch();
                             }
@@ -2272,6 +2448,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                                     &capture_active,
                                     &frame_notify,
                                     &panel_count_atomic,
+                                    cursor_mode,
                                 ) {
                                     atlas_ring.bump_layout_epoch();
                                 }
@@ -2302,6 +2479,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                                 &capture_active,
                                 &frame_notify,
                                 &panel_count_atomic,
+                                cursor_mode,
                             ) {
                                 atlas_ring.bump_layout_epoch();
                             }
@@ -2321,6 +2499,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                                     &capture_active,
                                     &frame_notify,
                                     &panel_count_atomic,
+                                    cursor_mode,
                                 ) {
                                     atlas_ring.bump_layout_epoch();
                                 }
@@ -2346,6 +2525,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                                     &capture_active,
                                     &frame_notify,
                                     &panel_count_atomic,
+                                    cursor_mode,
                                 ) {
                                     atlas_ring.bump_layout_epoch();
                                 }
@@ -2438,6 +2618,11 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                         initial_head_centered = false;
                         last_head_pose_at = None;
                         settle_recenter_at = None;
+                        cursor_sent = None;
+                        cursor_recheck_at = Instant::now();
+                        baked_pending = None;
+                        baked_framed = None;
+                        baked_submitted.clear();
                     }
                 }
                 Err(e) => eprintln!("[schorl-native] stream clone failed: {e}"),
@@ -2572,6 +2757,60 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
             presence.restore.poll(Instant::now(), || {
                 run_cockpit_hook(cmd, "physical 4K restore")
             });
+        }
+
+        // 4b. Host cursor from the Hyprland tracker. Overlay: MSG_HOST_CURSOR at the
+        // tracker rate (re-checked every 250 ms for topology changes). Baked: arm a
+        // timing mark resolved by the first video frame that captured the change.
+        if let Some(tracker) = cursor_tracker.as_ref() {
+            let recheck = cursor_mode == CursorMode::Overlay && Instant::now() >= cursor_recheck_at;
+            if tracker.seq() != cursor_seen_seq || recheck {
+                let s = tracker.latest();
+                let moved = s.seq != cursor_seen_seq;
+                cursor_seen_seq = s.seq;
+                let target = s
+                    .output
+                    .as_deref()
+                    .and_then(|o| mirror_window_for_output(&layout, &runtimes, o));
+                let trace = s
+                    .output
+                    .clone()
+                    .filter(|_| moved)
+                    .map(|output| CursorTrace {
+                        detected_at: s.detected_at,
+                        output,
+                    });
+                if let Some(t) = trace.as_ref() {
+                    match cursor_detected.iter_mut().find(|(o, _)| *o == t.output) {
+                        Some((_, n)) => *n += 1,
+                        None => cursor_detected.push((Arc::clone(&t.output), 1)),
+                    }
+                }
+                match cursor_mode {
+                    CursorMode::Overlay => {
+                        cursor_recheck_at = Instant::now() + Duration::from_millis(250);
+                        let pkt =
+                            target.map_or((0, 0.5, 0.5, 0), |w| (w, s.u, s.v, CURSOR_FLAG_ACTIVE));
+                        if cursor_sent != Some(pkt)
+                            && let Some(c) = client.as_ref()
+                        {
+                            match c.send_host_cursor_latest(pkt.0, pkt.1, pkt.2, pkt.3, trace) {
+                                Ok(()) => cursor_sent = Some(pkt),
+                                Err(e) => {
+                                    eprintln!("[schorl-native] cursor write failed: {e}");
+                                    client = None;
+                                    presence.disconnect(Instant::now(), restore_delay);
+                                }
+                            }
+                        }
+                    }
+                    CursorMode::Baked => {
+                        if target.is_some() && baked_pending.is_none() {
+                            baked_pending = trace;
+                        }
+                    }
+                }
+            }
         }
 
         // 5. Automatic mount/resume eye-level cockpit recenter + 0.65s settle recenter
@@ -2746,6 +2985,12 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                         if g.generation != rt.seen_gen || single_local_yuv.is_empty() {
                             new_dims = Some((g.width, g.height));
                             ready_at = g.last_ready_at;
+                            arm_baked_frame(
+                                &mut baked_pending,
+                                &mut baked_framed,
+                                &g.output_name,
+                                ready_at,
+                            );
                             std::mem::swap(&mut single_local_yuv, &mut g.yuv420p);
                             rt.seen_gen = g.generation;
                             rt.pixel_w = g.width;
@@ -2837,6 +3082,12 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                                 rt.pixel_w = g.width;
                                 rt.pixel_h = g.height;
                                 rt.last_ready_at = g.last_ready_at;
+                                arm_baked_frame(
+                                    &mut baked_pending,
+                                    &mut baked_framed,
+                                    &g.output_name,
+                                    g.last_ready_at,
+                                );
                                 swapped_frame = Some((g.width, g.height, g.last_ready_at));
                             }
                         } else if !g.connected && rt.frame_available {
@@ -2889,6 +3140,14 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                     stat_blit_ms_sum += f64::from(encoded.stamp.blit_ms);
                     stat_pipe_ms_sum += f64::from(encoded.stamp.pipe_write_ms);
                     stat_enc_ms_sum += f64::from(encoded.encode_ms);
+                    // AUs leave in submission order; superseded submissions resolve
+                    // with the next AU, which carries newer pixels.
+                    let mut cursor_trace = None;
+                    while let Some((_, t)) =
+                        baked_submitted.pop_front_if(|(at, _)| *at <= encoded.stamp.submitted_at)
+                    {
+                        cursor_trace.get_or_insert(t);
+                    }
 
                     if let Some(c) = client.as_ref() {
                         frame_seq = frame_seq.wrapping_add(1);
@@ -2902,6 +3161,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                             annex_b: encoded.unit.annex_b,
                             capture_ready_at: encoded.stamp.capture_ready_at,
                             is_tail_flush: encoded.stamp.is_tail_flush,
+                            cursor_trace,
                         });
                         if let Err(e) = push_res {
                             eprintln!("[schorl-native] video queue failed: {e}");
@@ -3064,6 +3324,9 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                             last_submit_at = submit_now;
                             if !flush_tail {
                                 pacer.mark_started(submit_now);
+                            }
+                            if let Some(t) = baked_framed.take() {
+                                baked_submitted.push_back((submit_now, t));
                             }
                         }
                         Err(e) => {
@@ -3272,6 +3535,23 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
 
+            let cursor_samples = client
+                .as_ref()
+                .map_or_else(Vec::new, ConnectedClient::take_cursor_samples);
+            if client.is_some() && (!cursor_samples.is_empty() || !cursor_detected.is_empty()) {
+                let utc = format_utc_rfc3339(SystemClock.now_utc());
+                for line in format_cursor_window(
+                    &utc,
+                    cursor_mode,
+                    stat_dt,
+                    &cursor_detected,
+                    cursor_samples,
+                ) {
+                    eprintln!("{line}");
+                }
+            }
+            cursor_detected.clear();
+
             stat_enc_frames = 0;
             stat_blit_ms_sum = 0.0;
             stat_pipe_ms_sum = 0.0;
@@ -3298,6 +3578,82 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+}
+
+/// Protocol `window_id` of the enabled mirror panel showing `output` (matched
+/// by requested name or by the name the capture actually connected to).
+fn mirror_window_for_output(
+    layout: &CockpitLayout,
+    runtimes: &[MirrorPanelRuntime],
+    output: &str,
+) -> Option<u32> {
+    layout.enabled_indices().into_iter().find_map(|i| {
+        let p = &layout.panels[i];
+        let hit = p.output == output
+            || runtimes
+                .iter()
+                .find(|rt| rt.window_id == p.window_id)
+                .and_then(|rt| rt.shared.lock().ok())
+                .is_some_and(|g| g.output_name == output);
+        hit.then_some(p.window_id)
+    })
+}
+
+/// Baked mode: a capture of the cursor's output that completed at or after the
+/// change was detected is taken to contain it (may undercount by up to one
+/// capture duration — conservative for the baked baseline). Keeps the oldest mark.
+fn arm_baked_frame(
+    pending: &mut Option<CursorTrace>,
+    framed: &mut Option<CursorTrace>,
+    output: &str,
+    ready_at: Option<Instant>,
+) {
+    if pending
+        .as_ref()
+        .is_some_and(|p| *p.output == *output && ready_at.is_some_and(|ra| ra >= p.detected_at))
+    {
+        let p = pending.take();
+        if framed.is_none() {
+            *framed = p;
+        }
+    }
+}
+
+/// One `[schorl-cursor]` line per output for a stats window: tracker-detected
+/// changes, cursor updates written to the Quest socket, and detect -> socket
+/// write latency percentiles.
+fn format_cursor_window(
+    utc: &str,
+    mode: CursorMode,
+    window_s: f32,
+    detected: &[(Arc<str>, u32)],
+    mut samples: Vec<(Arc<str>, f32)>,
+) -> Vec<String> {
+    let mut outputs: Vec<Arc<str>> = detected
+        .iter()
+        .map(|(o, _)| Arc::clone(o))
+        .chain(samples.iter().map(|(o, _)| Arc::clone(o)))
+        .collect();
+    outputs.sort();
+    outputs.dedup();
+    samples.sort_by(|a, b| a.1.total_cmp(&b.1));
+    outputs
+        .iter()
+        .map(|out| {
+            let det = detected.iter().find(|(o, _)| o == out).map_or(0, |(_, n)| *n);
+            let ms: Vec<f32> = samples.iter().filter(|(o, _)| o == out).map(|(_, m)| *m).collect();
+            let pct = |p| native_host_cursor::percentile(&ms, p);
+            format!(
+                "[schorl-cursor] utc={utc} mode={} output={out} window_s={window_s:.2} detected={det} sent={} sent_hz={:.1} detect_to_tx_ms_p50={:.2} p99={:.2} max={:.2}",
+                mode.as_str(),
+                ms.len(),
+                ms.len() as f32 / window_s.max(1e-3),
+                pct(50.0),
+                pct(99.0),
+                ms.last().copied().unwrap_or(0.0),
+            )
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4201,6 +4557,7 @@ fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                         annex_b: unit.annex_b,
                         capture_ready_at: encode_started,
                         is_tail_flush: flush_tail,
+                        cursor_trace: None,
                     }) {
                         eprintln!("[schorl-native] video write failed: {e}");
                         client = None;
@@ -4844,6 +5201,7 @@ mod tests {
                 annex_b: vec![0, 0, 0, 1, 0x65, 0x88],
                 capture_ready_at: Instant::now(),
                 is_tail_flush: false,
+                cursor_trace: None,
             })
             .unwrap();
 
@@ -4869,5 +5227,231 @@ mod tests {
         let stats = client.take_tx_window_stats();
         assert_eq!(stats.frames_sent, 1);
         assert!(stats.bytes_sent >= 38);
+    }
+
+    #[test]
+    fn cli_cursor_mode_defaults_to_baked_with_trace() {
+        let def = parse_args_from(args(&["--mirror-output", "HDMI-A-1"])).unwrap();
+        assert_eq!(def.cursor_mode, CursorMode::Baked);
+        assert!(def.cursor_trace);
+        let ov = parse_args_from(args(&["--cursor-mode", "overlay", "--no-cursor-trace"])).unwrap();
+        assert_eq!(ov.cursor_mode, CursorMode::Overlay);
+        assert!(!ov.cursor_trace);
+        assert!(parse_args_from(args(&["--cursor-mode", "bogus"])).is_err());
+        assert!(parse_args_from(args(&["--cursor-mode"])).is_err());
+    }
+
+    fn read_packet(peer: &mut UnixStream) -> (u8, Vec<u8>) {
+        let mut hdr = [0u8; 12];
+        peer.read_exact(&mut hdr).unwrap();
+        assert_eq!(&hdr[..4], b"SCNL");
+        let plen = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+        let mut payload = vec![0u8; plen];
+        peer.read_exact(&mut payload).unwrap();
+        (hdr[4], payload)
+    }
+
+    #[test]
+    fn host_cursor_latest_coalesces_behind_video_and_keeps_wire_shape() {
+        let (host, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let host = NativeStream::Lan(host);
+        let reader = host.try_clone().unwrap();
+        let client = ConnectedClient::new(host, reader);
+        // A 4 MiB AU stalls the TX thread in write() until the peer reads.
+        client
+            .push_video(OutboundVideo {
+                width: 320,
+                height: 180,
+                seq: 1,
+                pts_us: 0,
+                is_keyframe: true,
+                annex_b: vec![0u8; 4 << 20],
+                capture_ready_at: Instant::now(),
+                is_tail_flush: false,
+                cursor_trace: None,
+            })
+            .unwrap();
+        thread::sleep(Duration::from_millis(50));
+        let old = Instant::now();
+        let trace = |at, out: &str| {
+            Some(CursorTrace {
+                detected_at: at,
+                output: Arc::from(out),
+            })
+        };
+        client
+            .send_host_cursor_latest(1, 0.1, 0.2, CURSOR_FLAG_ACTIVE, trace(old, "HDMI-A-1"))
+            .unwrap();
+        client
+            .send_host_cursor_latest(
+                2,
+                0.25,
+                0.75,
+                CURSOR_FLAG_ACTIVE,
+                trace(Instant::now(), "R"),
+            )
+            .unwrap();
+
+        let (t0, _) = read_packet(&mut peer);
+        assert_eq!(t0, 0x01);
+        let (t1, p1) = read_packet(&mut peer);
+        assert_eq!(t1, 0x04);
+        assert_eq!(p1.len(), 16);
+        assert_eq!(&p1[0..4], &2u32.to_be_bytes());
+        assert_eq!(&p1[4..8], &0.25f32.to_be_bytes());
+        assert_eq!(&p1[8..12], &0.75f32.to_be_bytes());
+        assert_eq!(&p1[12..16], &CURSOR_FLAG_ACTIVE.to_be_bytes());
+        peer.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let mut b = [0u8; 1];
+        assert!(
+            peer.read(&mut b).is_err(),
+            "only one coalesced cursor packet"
+        );
+
+        let samples = client.take_cursor_samples();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(
+            &*samples[0].0, "HDMI-A-1",
+            "oldest unsent change is the one timed"
+        );
+        assert!(client.take_cursor_samples().is_empty());
+    }
+
+    #[test]
+    fn baked_trace_resolves_on_video_write() {
+        let (host, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let host = NativeStream::Lan(host);
+        let reader = host.try_clone().unwrap();
+        let client = ConnectedClient::new(host, reader);
+        client
+            .push_video(OutboundVideo {
+                width: 320,
+                height: 180,
+                seq: 1,
+                pts_us: 0,
+                is_keyframe: true,
+                annex_b: vec![0, 0, 0, 1, 0x65],
+                capture_ready_at: Instant::now(),
+                is_tail_flush: false,
+                cursor_trace: Some(CursorTrace {
+                    detected_at: Instant::now() - Duration::from_millis(30),
+                    output: Arc::from("HDMI-A-1"),
+                }),
+            })
+            .unwrap();
+        assert_eq!(read_packet(&mut peer).0, 0x01);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let samples = loop {
+            let s = client.take_cursor_samples();
+            if !s.is_empty() || Instant::now() > deadline {
+                break s;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(samples.len(), 1);
+        assert!(samples[0].1 >= 30.0);
+    }
+
+    #[test]
+    fn arm_baked_frame_requires_same_output_and_later_capture() {
+        let t0 = Instant::now();
+        let mark = || {
+            Some(CursorTrace {
+                detected_at: t0,
+                output: Arc::from("HDMI-A-1"),
+            })
+        };
+        let (mut pending, mut framed) = (mark(), None);
+        arm_baked_frame(&mut pending, &mut framed, "SCHORL-RIGHT", Some(t0));
+        assert!(pending.is_some() && framed.is_none(), "other output");
+        arm_baked_frame(&mut pending, &mut framed, "HDMI-A-1", None);
+        arm_baked_frame(
+            &mut pending,
+            &mut framed,
+            "HDMI-A-1",
+            t0.checked_sub(Duration::from_millis(1)),
+        );
+        assert!(
+            pending.is_some() && framed.is_none(),
+            "capture before detect"
+        );
+        arm_baked_frame(&mut pending, &mut framed, "HDMI-A-1", Some(t0));
+        assert!(pending.is_none() && framed.is_some());
+        let older = framed.as_ref().unwrap().detected_at;
+        pending = Some(CursorTrace {
+            detected_at: t0 + Duration::from_millis(5),
+            output: Arc::from("HDMI-A-1"),
+        });
+        arm_baked_frame(
+            &mut pending,
+            &mut framed,
+            "HDMI-A-1",
+            Some(t0 + Duration::from_millis(9)),
+        );
+        assert!(pending.is_none());
+        assert_eq!(framed.unwrap().detected_at, older, "oldest mark kept");
+    }
+
+    #[test]
+    fn cursor_window_lines_carry_utc_output_counts_and_percentiles() {
+        let hdmi: Arc<str> = Arc::from("HDMI-A-1");
+        let right: Arc<str> = Arc::from("SCHORL-RIGHT-X");
+        let mut samples: Vec<(Arc<str>, f32)> =
+            (1..=100).map(|i| (Arc::clone(&hdmi), i as f32)).collect();
+        samples.push((Arc::clone(&right), 4.0));
+        let lines = format_cursor_window(
+            "2026-12-18T08:00:00.000Z",
+            CursorMode::Overlay,
+            1.0,
+            &[(Arc::clone(&hdmi), 90), (Arc::from("DP-2"), 3)],
+            samples,
+        );
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("output=DP-2 ") && lines[0].contains("detected=3 sent=0"));
+        assert_eq!(
+            lines[1],
+            "[schorl-cursor] utc=2026-12-18T08:00:00.000Z mode=overlay output=HDMI-A-1 window_s=1.00 detected=90 sent=100 sent_hz=100.0 detect_to_tx_ms_p50=50.00 p99=99.00 max=100.00"
+        );
+        assert!(
+            lines[2].contains("output=SCHORL-RIGHT-X ") && lines[2].contains("detected=0 sent=1")
+        );
+    }
+
+    #[test]
+    fn mirror_window_for_output_maps_enabled_panels_by_name() {
+        let specs: Vec<MirrorPanelSpec> = [
+            "HDMI-A-1:center:2560x1440",
+            "SCHORL-RIGHT-X:right:1264x710",
+            "SCHORL-BOTTOM-X:bottom:1280x704",
+        ]
+        .iter()
+        .map(|s| MirrorPanelSpec::parse(s).unwrap())
+        .collect();
+        let layout = CockpitLayout::from_specs(
+            &specs,
+            2.6,
+            1.55,
+            Some(CockpitPreset::parse("cockpit-right").unwrap()),
+            ResolutionMode::parse("packed-3840x1440").unwrap(),
+        );
+        let id = |name: &str| {
+            layout
+                .panels
+                .iter()
+                .find(|p| p.output == name)
+                .map(|p| p.window_id)
+        };
+        for name in ["HDMI-A-1", "SCHORL-RIGHT-X", "SCHORL-BOTTOM-X"] {
+            assert_eq!(
+                mirror_window_for_output(&layout, &[], name),
+                id(name),
+                "{name}"
+            );
+            assert!(id(name).is_some_and(|w| (1..=16).contains(&w)));
+        }
+        assert_eq!(mirror_window_for_output(&layout, &[], "DP-2"), None);
     }
 }

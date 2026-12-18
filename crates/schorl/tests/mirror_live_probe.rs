@@ -260,3 +260,58 @@ fn live_service_cursor_sweep_reaches_quest3() {
         "Quest 3 decode FPS too low during sweep: {dec_fps}"
     );
 }
+
+/// `--cursor-mode overlay` premise: capturing with `overlay_cursor=false`
+/// leaves the OS cursor out of the frame. Read-only — never moves the cursor;
+/// it captures whichever output the cursor is on right now (park it on a
+/// headless side panel to check the software-cursor case).
+#[test]
+#[ignore = "requires live Hyprland compositor with a visible cursor"]
+fn live_capture_without_cursor_paint_excludes_cursor() {
+    use schorl::native_host_cursor::{
+        discover_socket_from_env, hypr_request, locate, parse_cursorpos, parse_monitors,
+    };
+    let sock = discover_socket_from_env().expect("hyprland socket");
+    let monitors = parse_monitors(&hypr_request(&sock, "j/monitors").unwrap()).unwrap();
+    let (x, y) = parse_cursorpos(&hypr_request(&sock, "j/cursorpos").unwrap()).unwrap();
+    let (i, u, v) = locate(&monitors, x, y).expect("cursor on an output");
+    let out = monitors[i].name.to_string();
+    let grab = |paint: bool| {
+        let mut cap = MirrorOutputCapture::connect(&out, None, paint).expect("connect");
+        cap.capture_next(Duration::from_secs(2))
+            .expect("capture")
+            .expect("frame");
+        let (w, h) = cap.dimensions();
+        (w, h, cap.yuv420p()[..(w * h) as usize].to_vec())
+    };
+    let (w, h, with) = grab(true);
+    let (_, _, without) = grab(false);
+    let s = w as f64 / monitors[i].w;
+    let (px, py) = ((u * w as f32) as i32, (v * h as f32) as i32);
+    let r = (14.0 * s) as i32;
+    // Arrow body sits right/below the hotspot; the control patch is far away.
+    let near = |yuv: &[u8]| patch_luma_hash(yuv, w, h, px + r, py + r, r);
+    let ctrl_x = if px > w as i32 / 2 {
+        px - 20 * r
+    } else {
+        px + 20 * r
+    };
+    let far = |yuv: &[u8]| patch_luma_hash(yuv, w, h, ctrl_x, py + r, r);
+    eprintln!(
+        "[probe] output={out} {w}x{h} cursor_px=({px},{py}) near paint/no-paint={:?}/{:?} far={:?}/{:?}",
+        near(&with),
+        near(&without),
+        far(&with),
+        far(&without)
+    );
+    assert_eq!(
+        far(&with),
+        far(&without),
+        "scene changed between captures; rerun"
+    );
+    assert_ne!(
+        near(&with),
+        near(&without),
+        "cursor patch identical: cursor hidden/inactive, or no-paint still contains it"
+    );
+}
