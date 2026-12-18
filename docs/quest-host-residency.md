@@ -1,0 +1,181 @@
+# Quest host residency — making the Schorl three-panel stream persistent
+
+## Purpose
+
+The Quest 3 three-panel stream (center HDMI-A-1 + right + bottom headless
+panels) has been running as a transient unit
+(`schorl-quest-cursor-three-27189.service`), which disappears on reboot or
+when the user manager restarts. This document declares the same stream as a
+persistent user unit so it can be enabled once and survive reboots, with the
+headless outputs created under fixed names instead of timestamped ones.
+
+The declaration is a faithful copy of the transient unit that was verified
+running on 2026-12-18/19 (binary build `f8d49866`, cursor overlay mode).
+Only the changes listed under "Differences from the transient unit" are
+intentional.
+
+## Files
+
+| File | Role |
+| --- | --- |
+| `deploy/schorl-quest-three.service` | systemd user unit for the streamer. Copied to `~/.config/systemd/user/`. |
+| `deploy/schorl-quest-three-setup.sh` | `ExecStartPre`: waits for Hyprland, creates/configures the headless outputs idempotently, restores `adb reverse` best-effort. Copied to `/home/minamorl/.local/state/schorl/schorl-quest-three-setup.sh`, which is the path the unit references. |
+| `/home/minamorl/.local/state/schorl/schorl-native-current` | Stable symlink to the streamer binary (not in git). Point it at a new build to upgrade; the unit does not change. |
+
+This repository is the source of the declaration; the runtime artifacts
+are the copies under `~/.config/systemd/user/` and
+`~/.local/state/schorl/`. Editing the repo files alone changes nothing at
+runtime — re-copy them (see "Applying") after any change.
+
+Stream parameters (unchanged from the transient unit): bind
+`192.168.11.10:27189` on `enp4s0`, x264, QP 12, packed 3840x1440,
+atlas 3072x1152, target 90 fps, cockpit-right preset, panel width 2.60,
+panel distance 1.55, shader `pure_black_desktop.frag`.
+
+### Differences from the transient unit
+
+- Headless output names are fixed: `SCHORL-RIGHT` / `SCHORL-BOTTOM`
+  (the transient unit used timestamped names
+  `SCHORL-RIGHT-20261218T050816Z` / `SCHORL-BOTTOM-20261218T050816Z`).
+  Only the name part of `--mirror-panel` changed; sizes are unchanged
+  (`right:1264x710`, `bottom:1280x704`).
+- `ExecStart` uses the stable symlink
+  `/home/minamorl/.local/state/schorl/schorl-native-current` instead of the
+  per-build path.
+- `ExecStartPre` (the setup script above) was added.
+- `[Unit]` gains `After=`/`Wants=graphical-session.target`; `[Service]`
+  gains `Restart=on-failure`, `RestartSec=5`; `[Install]` gains
+  `WantedBy=graphical-session.target`. The user manager environment already
+  carries `HYPRLAND_INSTANCE_SIGNATURE` and `WAYLAND_DISPLAY`, which the
+  unit inherits.
+
+### Headless output geometry
+
+Verified with `hyprctl -j monitors`:
+
+| Output | Mode | Position | Scale | Notes |
+| --- | --- | --- | --- | --- |
+| HDMI-A-1 | 3840x2160@120 | 0,0 | 1.25 | logical 3072x1728 |
+| SCHORL-RIGHT | 1280x720@60 | 3072,0 | 1 | right of the logical center |
+| SCHORL-BOTTOM | 1280x704@60 | 896,1728 | 1 | below the logical center |
+
+The setup script creates each output with
+`hyprctl output create headless <name>` if missing and always reapplies
+`hyprctl keyword monitor "<name>,<mode>@60,<pos>,1"`.
+
+## Applying (install)
+
+Do this while the transient unit is still running; nothing here disturbs it.
+
+```sh
+# 1. Point the stable symlink at the currently verified build (f8d49866)
+#    (ln -sf, so re-running this step is idempotent)
+ln -sf /home/minamorl/.local/state/cc/schorl-cursor-20261218/schorl-native-cursor-overlay-f8d49866 \
+      ~/.local/state/schorl/schorl-native-current
+
+# 2. Install the runtime copies: the unit into the user unit directory and
+#    the setup script into the state directory the unit's ExecStartPre
+#    points at. Both copies are required; the repo files alone do not run.
+cp deploy/schorl-quest-three.service ~/.config/systemd/user/
+cp deploy/schorl-quest-three-setup.sh ~/.local/state/schorl/schorl-quest-three-setup.sh
+chmod +x ~/.local/state/schorl/schorl-quest-three-setup.sh
+
+# 3. Reload and enable (takes effect at the next graphical session / switch-over)
+systemctl --user daemon-reload
+systemctl --user enable schorl-quest-three.service
+```
+
+## Switching over from the transient unit
+
+Both units bind the same address/port and mirror the same panels, so they
+must not run at the same time. Switch deliberately, in one sitting:
+
+```sh
+# 1. Stop the transient unit
+systemctl --user stop schorl-quest-cursor-three-27189.service
+
+# 2. Remove the old timestamped headless outputs
+hyprctl output remove SCHORL-RIGHT-20261218T050816Z
+hyprctl output remove SCHORL-BOTTOM-20261218T050816Z
+
+# 3. Start the persistent unit (ExecStartPre creates SCHORL-RIGHT / SCHORL-BOTTOM)
+systemctl --user start schorl-quest-three.service
+
+# 4. Verify: journal, outputs, and an actual Quest connection
+journalctl --user -u schorl-quest-three.service -n 100 --no-pager
+hyprctl monitors
+# then connect from the Quest and confirm all three panels render
+```
+
+## Rolling back
+
+```sh
+systemctl --user stop schorl-quest-three.service
+systemctl --user disable schorl-quest-three.service
+hyprctl output remove SCHORL-RIGHT
+hyprctl output remove SCHORL-BOTTOM
+```
+
+Then re-create the timestamped outputs and re-start the transient unit
+exactly as it was launched before (its definition is preserved in the
+state snapshots under `~/.local/state/schorl/*-unit-*.txt`), or simply
+reboot-free re-run the original launch command. Verify with
+`hyprctl monitors` and a Quest connection as above.
+
+## Known debt
+
+- **Worktree paths**: `WorkingDirectory` and the `--shader` path in the
+  unit still point into the `quest-lan-pairing-20261217` worktree
+  (`/home/minamorl/repos/.worktrees/schorl/quest-lan-pairing-20261217`).
+  When this stream moves to a permanent branch/checkout, update both
+  places (2 spots) in `deploy/schorl-quest-three.service`.
+- The `LD_LIBRARY_PATH` in the unit pins specific `/nix/store` paths
+  (wayland, libxkbcommon); a Nix profile update that garbage-collects
+  those store paths will break the unit until the paths are refreshed.
+
+## logcat capture
+
+Yui runs a logcat capture as the user unit
+`quest-logcat-capture.service`: rotated stream files (20 MB splits) under
+`~/.local/state/schorl/quest-logcat/stream/`. Note that this unit is
+**transient, not persistent** (its FragmentPath is under
+`/run/user/1000/systemd/transient/`): it disappears on reboot or when the
+user session ends, and Yui starts it again each time. Making the capture
+itself persistent is future work. The log covering the freeze
+after the 2026-12-19 reboot was saved to
+`~/.local/state/schorl/quest-logcat/freeze-20261219-0031-005100.log`.
+
+Manual capture, when needed:
+
+```sh
+# adb lives in the nix android-tools store path if not on PATH:
+ADB=$(ls -d /nix/store/*-android-tools-*/bin/adb 2>/dev/null | head -1)
+# Quest 3 serial: 2G0YC5ZG5V0BVF
+"$ADB" -s 2G0YC5ZG5V0BVF logcat -v threadtime -b main,system,crash,events
+```
+
+Note: rebooting the Quest drops `adb reverse tcp:27189 tcp:27189`.
+Always address the Quest by serial — more than one adb device is attached
+to this host, and a serial-less `adb reverse` fails with
+"more than one device/emulator". At present (the persistent unit is not
+installed yet) restore the reverse by hand:
+
+```sh
+"$ADB" -s 2G0YC5ZG5V0BVF reverse tcp:27189 tcp:27189
+```
+
+Once the residency in this document has been applied, restarting
+`schorl-quest-three.service` also restores it: its setup script runs the
+same serial-addressed reverse when the Quest responds.
+
+A short copy of just this section also lives on the host at
+`~/.local/state/schorl/quest-logcat/README-capture.md` so it can be read
+on site without waiting for this document.
+
+## TLS
+
+The LAN TLS settings come from the `EnvironmentFile`
+`/home/minamorl/.local/state/schorl/lan-tls/schorl-lan.env`. The
+certificate and key are referenced by file path inside the
+`lan-tls` directory next to it. Their contents are secrets: do not copy
+them into this repository, issues, or chat logs — paths and names only.
