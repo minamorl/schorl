@@ -58,7 +58,7 @@ use schorl::native_encoder::{
     EncodeFrameStamp, EncoderBackend, EncoderOptions, NativeH264Encoder, PipelinedEncoderEvent,
     PipelinedH264Encoder, is_touchdeck_vcn_active,
 };
-use schorl::native_host_cursor::{self, HyprCursorTracker};
+use schorl::native_host_cursor::{self, CursorOutputRule, HyprCursorTracker};
 use schorl::native_input::{NativeHostInput, NativeHostInputEvent};
 use schorl::native_lan::{NativeListener, NativeStream};
 use schorl::native_mirror::MirrorOutputCapture;
@@ -140,10 +140,14 @@ struct Config {
     disconnect_restore_secs: u64,
     cursor_mode: CursorMode,
     cursor_trace: bool,
+    cursor_rule: CursorOutputRule,
 }
 
+/// Cursor timing samples are grouped by output and the path actually used.
+type CursorKey = (Arc<str>, CursorMode);
+
 /// How the mirror delivers the host OS cursor to the Quest.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum CursorMode {
     /// Compositor paints the cursor into the captured video (legacy default).
     Baked,
@@ -194,6 +198,7 @@ impl Default for Config {
             disconnect_restore_secs: DEFAULT_DISCONNECT_RESTORE_SECS,
             cursor_mode: CursorMode::Baked,
             cursor_trace: true,
+            cursor_rule: CursorOutputRule::default(),
         }
     }
 }
@@ -401,6 +406,17 @@ where
                 };
             }
             "--no-cursor-trace" => cfg.cursor_trace = false,
+            "--video-cursor-output" | "--overlay-cursor-output" => {
+                let name = args
+                    .next()
+                    .filter(|n| !n.is_empty() && !n.starts_with('-'))
+                    .ok_or_else(|| format!("{arg} requires an output name"))?;
+                if arg == "--video-cursor-output" {
+                    cfg.cursor_rule.video.push(name);
+                } else {
+                    cfg.cursor_rule.overlay.push(name);
+                }
+            }
             "--ctl-sock" => {
                 cfg.ctl_sock = PathBuf::from(args.next().ok_or("--ctl-sock requires a path")?);
             }
@@ -440,6 +456,7 @@ where
                      [--discovery-port 27190 | --no-discovery] \
                      [--on-disconnect-cmd CMD] [--on-reconnect-cmd CMD] [--disconnect-restore-secs 15] \
                      [--cursor-mode baked|overlay] [--no-cursor-trace] \
+                     [--video-cursor-output NAME]... [--overlay-cursor-output NAME]... \
                      [--ctl-sock PATH] [--ctl <{CTL_HELP}>] \
                      [--atlas 3840x2160] [--window-size 1600x1000] [--exec 'foot'] [-- cmd args...]\n\
                      LAN requires the interface IPv4 address in --bind and PEM paths in \
@@ -591,6 +608,14 @@ struct OutboundVideo {
 struct CursorTrace {
     detected_at: Instant,
     output: Arc<str>,
+    /// Path that delivers this change (overlay packet or baked video frame).
+    route: CursorMode,
+}
+
+impl CursorTrace {
+    fn key(self) -> CursorKey {
+        (self.output, self.route)
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -614,7 +639,7 @@ fn record_cursor_trace(state: &Mutex<ClientTxState>, trace: Option<CursorTrace>)
     if let Some(t) = trace {
         let ms = t.detected_at.elapsed().as_secs_f32() * 1000.0;
         let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-        g.cursor_samples.push((t.output, ms));
+        g.cursor_samples.push((t.key(), ms));
     }
 }
 
@@ -628,7 +653,7 @@ struct ClientTxState {
     sum_send_ms: f64,
     sum_e2e_host_ms: f64,
     e2e_samples: u64,
-    cursor_samples: Vec<(Arc<str>, f32)>,
+    cursor_samples: Vec<(CursorKey, f32)>,
     tx_notify: Option<Arc<(Mutex<u64>, Condvar)>>,
 }
 
@@ -779,8 +804,7 @@ impl ConnectedClient {
                                     }
                                     if let Some(t) = vid.cursor_trace {
                                         let ms = done_at.saturating_duration_since(t.detected_at);
-                                        g.cursor_samples
-                                            .push((t.output, ms.as_secs_f32() * 1000.0));
+                                        g.cursor_samples.push((t.key(), ms.as_secs_f32() * 1000.0));
                                     }
                                 }
                                 Err(e) => {
@@ -896,7 +920,7 @@ impl ConnectedClient {
         })
     }
 
-    fn take_cursor_samples(&self) -> Vec<(Arc<str>, f32)> {
+    fn take_cursor_samples(&self) -> Vec<(CursorKey, f32)> {
         let mut g = self.tx_state.0.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut g.cursor_samples)
     }
@@ -2112,9 +2136,12 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no Hyprland IPC socket"))
             .and_then(|sock| {
                 eprintln!("[schorl-native] hyprland cursor IPC: {}", sock.display());
-                HyprCursorTracker::spawn(sock, native_host_cursor::DEFAULT_POLL_PERIOD, move || {
-                    signal_wakeup(&notify)
-                })
+                HyprCursorTracker::spawn(
+                    sock,
+                    native_host_cursor::DEFAULT_POLL_PERIOD,
+                    cfg.cursor_rule.clone(),
+                    move || signal_wakeup(&notify),
+                )
             }) {
             Ok(t) => Some(t),
             Err(e) => {
@@ -2134,6 +2161,11 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
         }
         (mode, _) => mode,
     };
+    if cursor_mode == CursorMode::Overlay {
+        eprintln!(
+            "[schorl-native] cursor overlay: MSG_HOST_CURSOR only on overlay-capable outputs; video-cursor outputs keep Hyprland's cursor in the video (overrides: --overlay-cursor-output / --video-cursor-output)"
+        );
+    }
 
     let mut runtimes: Vec<MirrorPanelRuntime> = Vec::new();
     sync_mirror_topology(
@@ -2273,7 +2305,7 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
     let mut cursor_seen_seq: u64 = 0;
     let mut cursor_sent: Option<(u32, f32, f32, u32)> = None;
     let mut cursor_recheck_at = Instant::now();
-    let mut cursor_detected: Vec<(Arc<str>, u32)> = Vec::new();
+    let mut cursor_detected: Vec<(CursorKey, u32)> = Vec::new();
     let mut baked_pending: Option<CursorTrace> = None;
     let mut baked_framed: Option<CursorTrace> = None;
     let mut baked_submitted: VecDeque<(Instant, CursorTrace)> = VecDeque::new();
@@ -2760,14 +2792,18 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
         }
 
         // 4b. Host cursor from the Hyprland tracker. Overlay: MSG_HOST_CURSOR at the
-        // tracker rate (re-checked every 250 ms for topology changes). Baked: arm a
-        // timing mark resolved by the first video frame that captured the change.
+        // tracker rate (re-checked every 250 ms for topology changes), but only on
+        // outputs whose capture excludes the cursor; on video-cursor (headless)
+        // outputs the overlay is hidden and Hyprland's own cursor stays in the
+        // video. Baked path: arm a timing mark resolved by the first video frame
+        // that captured the change.
         if let Some(tracker) = cursor_tracker.as_ref() {
             let recheck = cursor_mode == CursorMode::Overlay && Instant::now() >= cursor_recheck_at;
             if tracker.seq() != cursor_seen_seq || recheck {
                 let s = tracker.latest();
                 let moved = s.seq != cursor_seen_seq;
                 cursor_seen_seq = s.seq;
+                let route = cursor_route(cursor_mode, s.video_cursor);
                 let target = s
                     .output
                     .as_deref()
@@ -2779,36 +2815,39 @@ fn run_mirror_mode(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
                     .map(|output| CursorTrace {
                         detected_at: s.detected_at,
                         output,
+                        route,
                     });
                 if let Some(t) = trace.as_ref() {
-                    match cursor_detected.iter_mut().find(|(o, _)| *o == t.output) {
+                    let key = t.clone().key();
+                    match cursor_detected.iter_mut().find(|(k, _)| *k == key) {
                         Some((_, n)) => *n += 1,
-                        None => cursor_detected.push((Arc::clone(&t.output), 1)),
+                        None => cursor_detected.push((key, 1)),
                     }
                 }
-                match cursor_mode {
-                    CursorMode::Overlay => {
-                        cursor_recheck_at = Instant::now() + Duration::from_millis(250);
-                        let pkt =
-                            target.map_or((0, 0.5, 0.5, 0), |w| (w, s.u, s.v, CURSOR_FLAG_ACTIVE));
-                        if cursor_sent != Some(pkt)
-                            && let Some(c) = client.as_ref()
-                        {
-                            match c.send_host_cursor_latest(pkt.0, pkt.1, pkt.2, pkt.3, trace) {
-                                Ok(()) => cursor_sent = Some(pkt),
-                                Err(e) => {
-                                    eprintln!("[schorl-native] cursor write failed: {e}");
-                                    client = None;
-                                    presence.disconnect(Instant::now(), restore_delay);
-                                }
+                if cursor_mode == CursorMode::Overlay {
+                    cursor_recheck_at = Instant::now() + Duration::from_millis(250);
+                    let pkt = match target {
+                        Some(w) if route == CursorMode::Overlay => {
+                            (w, s.u, s.v, CURSOR_FLAG_ACTIVE)
+                        }
+                        _ => (0, 0.5, 0.5, 0),
+                    };
+                    if cursor_sent != Some(pkt)
+                        && let Some(c) = client.as_ref()
+                    {
+                        let pkt_trace = trace.clone().filter(|t| t.route == CursorMode::Overlay);
+                        match c.send_host_cursor_latest(pkt.0, pkt.1, pkt.2, pkt.3, pkt_trace) {
+                            Ok(()) => cursor_sent = Some(pkt),
+                            Err(e) => {
+                                eprintln!("[schorl-native] cursor write failed: {e}");
+                                client = None;
+                                presence.disconnect(Instant::now(), restore_delay);
                             }
                         }
                     }
-                    CursorMode::Baked => {
-                        if target.is_some() && baked_pending.is_none() {
-                            baked_pending = trace;
-                        }
-                    }
+                }
+                if route == CursorMode::Baked && target.is_some() && baked_pending.is_none() {
+                    baked_pending = trace;
                 }
             }
         }
@@ -3619,33 +3658,45 @@ fn arm_baked_frame(
     }
 }
 
-/// One `[schorl-cursor]` line per output for a stats window: tracker-detected
-/// changes, cursor updates written to the Quest socket, and detect -> socket
-/// write latency percentiles.
+/// Path that delivers a cursor change on an output: the overlay only where the
+/// capture excludes the cursor; video-cursor outputs always use the video.
+fn cursor_route(mode: CursorMode, video_cursor: bool) -> CursorMode {
+    if video_cursor {
+        CursorMode::Baked
+    } else {
+        mode
+    }
+}
+
+/// One `[schorl-cursor]` line per (output, path) for a stats window:
+/// tracker-detected changes, cursor updates written to the Quest socket, and
+/// detect -> socket write latency percentiles. `mode` is the path actually
+/// used for that output; `launch` is `--cursor-mode`.
 fn format_cursor_window(
     utc: &str,
-    mode: CursorMode,
+    launch: CursorMode,
     window_s: f32,
-    detected: &[(Arc<str>, u32)],
-    mut samples: Vec<(Arc<str>, f32)>,
+    detected: &[(CursorKey, u32)],
+    mut samples: Vec<(CursorKey, f32)>,
 ) -> Vec<String> {
-    let mut outputs: Vec<Arc<str>> = detected
+    let mut keys: Vec<CursorKey> = detected
         .iter()
-        .map(|(o, _)| Arc::clone(o))
-        .chain(samples.iter().map(|(o, _)| Arc::clone(o)))
+        .map(|(k, _)| k.clone())
+        .chain(samples.iter().map(|(k, _)| k.clone()))
         .collect();
-    outputs.sort();
-    outputs.dedup();
+    keys.sort();
+    keys.dedup();
     samples.sort_by(|a, b| a.1.total_cmp(&b.1));
-    outputs
-        .iter()
-        .map(|out| {
-            let det = detected.iter().find(|(o, _)| o == out).map_or(0, |(_, n)| *n);
-            let ms: Vec<f32> = samples.iter().filter(|(o, _)| o == out).map(|(_, m)| *m).collect();
+    keys.iter()
+        .map(|key| {
+            let det = detected.iter().find(|(k, _)| k == key).map_or(0, |(_, n)| *n);
+            let ms: Vec<f32> = samples.iter().filter(|(k, _)| k == key).map(|(_, m)| *m).collect();
             let pct = |p| native_host_cursor::percentile(&ms, p);
             format!(
-                "[schorl-cursor] utc={utc} mode={} output={out} window_s={window_s:.2} detected={det} sent={} sent_hz={:.1} detect_to_tx_ms_p50={:.2} p99={:.2} max={:.2}",
-                mode.as_str(),
+                "[schorl-cursor] utc={utc} mode={} launch={} output={} window_s={window_s:.2} detected={det} sent={} sent_hz={:.1} detect_to_tx_ms_p50={:.2} p99={:.2} max={:.2}",
+                key.1.as_str(),
+                launch.as_str(),
+                key.0,
                 ms.len(),
                 ms.len() as f32 / window_s.max(1e-3),
                 pct(50.0),
@@ -5239,6 +5290,34 @@ mod tests {
         assert!(!ov.cursor_trace);
         assert!(parse_args_from(args(&["--cursor-mode", "bogus"])).is_err());
         assert!(parse_args_from(args(&["--cursor-mode"])).is_err());
+        assert!(def.cursor_rule.video.is_empty() && def.cursor_rule.overlay.is_empty());
+        let rule = parse_args_from(args(&[
+            "--video-cursor-output",
+            "HDMI-A-1",
+            "--overlay-cursor-output",
+            "SCHORL-RIGHT-X",
+            "--video-cursor-output",
+            "DP-2",
+        ]))
+        .unwrap()
+        .cursor_rule;
+        assert_eq!(rule.video, ["HDMI-A-1", "DP-2"]);
+        assert_eq!(rule.overlay, ["SCHORL-RIGHT-X"]);
+        assert!(parse_args_from(args(&["--video-cursor-output"])).is_err());
+        assert!(parse_args_from(args(&["--overlay-cursor-output", "--qp"])).is_err());
+    }
+
+    #[test]
+    fn overlay_route_only_where_capture_excludes_the_cursor() {
+        use CursorMode::{Baked, Overlay};
+        assert_eq!(cursor_route(Overlay, false), Overlay);
+        assert_eq!(
+            cursor_route(Overlay, true),
+            Baked,
+            "headless: no double cursor"
+        );
+        assert_eq!(cursor_route(Baked, false), Baked);
+        assert_eq!(cursor_route(Baked, true), Baked);
     }
 
     fn read_packet(peer: &mut UnixStream) -> (u8, Vec<u8>) {
@@ -5278,6 +5357,7 @@ mod tests {
             Some(CursorTrace {
                 detected_at: at,
                 output: Arc::from(out),
+                route: CursorMode::Overlay,
             })
         };
         client
@@ -5313,7 +5393,8 @@ mod tests {
         let samples = client.take_cursor_samples();
         assert_eq!(samples.len(), 1);
         assert_eq!(
-            &*samples[0].0, "HDMI-A-1",
+            samples[0].0,
+            (Arc::from("HDMI-A-1"), CursorMode::Overlay),
             "oldest unsent change is the one timed"
         );
         assert!(client.take_cursor_samples().is_empty());
@@ -5338,7 +5419,8 @@ mod tests {
                 is_tail_flush: false,
                 cursor_trace: Some(CursorTrace {
                     detected_at: Instant::now() - Duration::from_millis(30),
-                    output: Arc::from("HDMI-A-1"),
+                    output: Arc::from("SCHORL-RIGHT-X"),
+                    route: CursorMode::Baked,
                 }),
             })
             .unwrap();
@@ -5352,6 +5434,10 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         };
         assert_eq!(samples.len(), 1);
+        assert_eq!(
+            samples[0].0,
+            (Arc::from("SCHORL-RIGHT-X"), CursorMode::Baked)
+        );
         assert!(samples[0].1 >= 30.0);
     }
 
@@ -5362,6 +5448,7 @@ mod tests {
             Some(CursorTrace {
                 detected_at: t0,
                 output: Arc::from("HDMI-A-1"),
+                route: CursorMode::Baked,
             })
         };
         let (mut pending, mut framed) = (mark(), None);
@@ -5384,6 +5471,7 @@ mod tests {
         pending = Some(CursorTrace {
             detected_at: t0 + Duration::from_millis(5),
             output: Arc::from("HDMI-A-1"),
+            route: CursorMode::Baked,
         });
         arm_baked_frame(
             &mut pending,
@@ -5397,26 +5485,34 @@ mod tests {
 
     #[test]
     fn cursor_window_lines_carry_utc_output_counts_and_percentiles() {
-        let hdmi: Arc<str> = Arc::from("HDMI-A-1");
-        let right: Arc<str> = Arc::from("SCHORL-RIGHT-X");
-        let mut samples: Vec<(Arc<str>, f32)> =
-            (1..=100).map(|i| (Arc::clone(&hdmi), i as f32)).collect();
-        samples.push((Arc::clone(&right), 4.0));
+        use CursorMode::{Baked, Overlay};
+        let hdmi: CursorKey = (Arc::from("HDMI-A-1"), Overlay);
+        let right: CursorKey = (Arc::from("SCHORL-RIGHT-X"), Baked);
+        let mut samples: Vec<(CursorKey, f32)> =
+            (1..=100).map(|i| (hdmi.clone(), i as f32)).collect();
+        samples.push((right.clone(), 4.0));
         let lines = format_cursor_window(
             "2026-12-18T08:00:00.000Z",
-            CursorMode::Overlay,
+            Overlay,
             1.0,
-            &[(Arc::clone(&hdmi), 90), (Arc::from("DP-2"), 3)],
+            &[
+                (hdmi.clone(), 90),
+                ((Arc::from("DP-2"), Overlay), 3),
+                (right, 2),
+            ],
             samples,
         );
         assert_eq!(lines.len(), 3);
         assert!(lines[0].contains("output=DP-2 ") && lines[0].contains("detected=3 sent=0"));
         assert_eq!(
             lines[1],
-            "[schorl-cursor] utc=2026-12-18T08:00:00.000Z mode=overlay output=HDMI-A-1 window_s=1.00 detected=90 sent=100 sent_hz=100.0 detect_to_tx_ms_p50=50.00 p99=99.00 max=100.00"
+            "[schorl-cursor] utc=2026-12-18T08:00:00.000Z mode=overlay launch=overlay output=HDMI-A-1 window_s=1.00 detected=90 sent=100 sent_hz=100.0 detect_to_tx_ms_p50=50.00 p99=99.00 max=100.00"
         );
         assert!(
-            lines[2].contains("output=SCHORL-RIGHT-X ") && lines[2].contains("detected=0 sent=1")
+            lines[2].contains("mode=baked launch=overlay output=SCHORL-RIGHT-X ")
+                && lines[2].contains("detected=2 sent=1"),
+            "headless output is reported on the baked path: {}",
+            lines[2]
         );
     }
 

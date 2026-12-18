@@ -262,9 +262,10 @@ fn live_service_cursor_sweep_reaches_quest3() {
 }
 
 /// `--cursor-mode overlay` premise: capturing with `overlay_cursor=false`
-/// leaves the OS cursor out of the frame. Read-only — never moves the cursor;
-/// it captures whichever output the cursor is on right now (park it on a
-/// headless side panel to check the software-cursor case).
+/// leaves the OS cursor out of the frame on overlay-capable outputs, and keeps
+/// it on video-cursor (headless) outputs, matching the routing rule.
+/// Read-only — never moves the cursor; it captures whichever output the
+/// cursor is on right now (park it on a side panel for the headless case).
 #[test]
 #[ignore = "requires live Hyprland compositor with a visible cursor"]
 fn live_capture_without_cursor_paint_excludes_cursor() {
@@ -309,9 +310,24 @@ fn live_capture_without_cursor_paint_excludes_cursor() {
         far(&without),
         "scene changed between captures; rerun"
     );
-    assert_ne!(
-        near(&with),
-        near(&without),
-        "cursor patch identical: cursor hidden/inactive, or no-paint still contains it"
+    // The overlay routing rule (MonitorRect::video_cursor) must match reality:
+    // overlay-capable outputs lose the cursor without paint; video-cursor
+    // (headless, software cursor) outputs keep it either way.
+    eprintln!(
+        "[probe] output={out} classified video_cursor={}",
+        monitors[i].video_cursor
     );
+    if monitors[i].video_cursor {
+        assert_eq!(
+            near(&with),
+            near(&without),
+            "classified video-cursor, but no-paint capture dropped the cursor"
+        );
+    } else {
+        assert_ne!(
+            near(&with),
+            near(&without),
+            "cursor patch identical: cursor hidden/inactive, or no-paint still contains it"
+        );
+    }
 }

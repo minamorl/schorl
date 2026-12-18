@@ -190,6 +190,52 @@ pub struct MonitorRect {
     pub w: f64,
     /// Logical height (pixels / scale).
     pub h: f64,
+    /// Hyprland draws the cursor into this output's own image, so captures
+    /// contain it even with `overlay_cursor = 0` (software cursor). Default
+    /// rule: `make`, `model` and `serial` all empty (headless outputs — measured
+    /// on Hyprland 0.56.2, 2026-12-18); see [`CursorOutputRule`] for overrides.
+    pub video_cursor: bool,
+}
+
+/// Name overrides for [`MonitorRect::video_cursor`]. `video` wins over `overlay`
+/// when a name is in both (a visible video cursor is the safe side).
+#[derive(Debug, Clone, Default)]
+pub struct CursorOutputRule {
+    /// Outputs forced to keep the cursor in the video.
+    pub video: Vec<String>,
+    /// Outputs forced to the overlay (capture excludes the cursor).
+    pub overlay: Vec<String>,
+}
+
+impl CursorOutputRule {
+    /// Apply the overrides on top of the parsed default rule.
+    pub fn apply(&self, monitors: &mut [MonitorRect]) {
+        for m in monitors {
+            if self.overlay.iter().any(|n| **n == *m.name) {
+                m.video_cursor = false;
+            }
+            if self.video.iter().any(|n| **n == *m.name) {
+                m.video_cursor = true;
+            }
+        }
+    }
+}
+
+/// `overlay-capable=[A] video-cursor=[B,C]` for logs.
+pub fn describe_cursor_outputs(monitors: &[MonitorRect]) -> String {
+    let names = |video: bool| {
+        monitors
+            .iter()
+            .filter(|m| m.video_cursor == video)
+            .map(|m| &*m.name)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        "overlay-capable=[{}] video-cursor=[{}]",
+        names(false),
+        names(true)
+    )
 }
 
 /// Parse `j/cursorpos` (`{"x": 2261, "y": 832}`) into logical coordinates.
@@ -218,12 +264,17 @@ pub fn parse_monitors(reply: &str) -> Option<Vec<MonitorRect>> {
                     std::mem::swap(&mut w, &mut h);
                 }
                 let (x, y) = (m.num("x")?, m.num("y")?);
+                let video_cursor = ["make", "model", "serial"].iter().all(|k| {
+                    matches!(m.get(k), None | Some(Json::Null))
+                        || m.get(k) == Some(&Json::Str(String::new()))
+                });
                 (w > 0.0 && h > 0.0).then(|| MonitorRect {
                     name: Arc::from(name.as_str()),
                     x,
                     y,
                     w,
                     h,
+                    video_cursor,
                 })
             })
             .collect(),
@@ -295,7 +346,7 @@ pub fn hypr_request(socket: &Path, cmd: &str) -> io::Result<String> {
 /// Latest cursor state published by the tracker.
 #[derive(Debug, Clone)]
 pub struct CursorSample {
-    /// Increments only when `(output, u, v)` changes.
+    /// Increments only when `(output, u, v, video_cursor)` changes.
     pub seq: u64,
     /// Output under the cursor (`None` = not on any known output / IPC down).
     pub output: Option<Arc<str>>,
@@ -303,6 +354,8 @@ pub struct CursorSample {
     pub u: f32,
     /// Vertical position inside `output`, `0` = top edge.
     pub v: f32,
+    /// `output` keeps the cursor in its captured video ([`MonitorRect::video_cursor`]).
+    pub video_cursor: bool,
     /// When the poller first observed this state.
     pub detected_at: Instant,
 }
@@ -322,19 +375,24 @@ impl HyprCursorTracker {
     pub fn spawn(
         socket: PathBuf,
         period: Duration,
+        rule: CursorOutputRule,
         on_change: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
         let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_owned());
         parse_cursorpos(&hypr_request(&socket, "j/cursorpos")?)
             .ok_or_else(|| bad("unparsable j/cursorpos"))?;
-        let monitors = parse_monitors(&hypr_request(&socket, "j/monitors")?)
+        let mut monitors = parse_monitors(&hypr_request(&socket, "j/monitors")?)
             .ok_or_else(|| bad("unparsable j/monitors"))?;
+        rule.apply(&mut monitors);
+        let mut described = describe_cursor_outputs(&monitors);
+        eprintln!("[schorl-native] hyprland cursor outputs: {described}");
 
         let shared = Arc::new(Mutex::new(CursorSample {
             seq: 0,
             output: None,
             u: 0.5,
             v: 0.5,
+            video_cursor: false,
             detected_at: Instant::now(),
         }));
         let seq = Arc::new(AtomicU64::new(0));
@@ -347,7 +405,7 @@ impl HyprCursorTracker {
                 let mut socket = socket;
                 let mut monitors = monitors;
                 let mut monitors_at = Instant::now();
-                let mut last: Option<(Option<Arc<str>>, f32, f32)> = None;
+                let mut last: Option<(Option<Arc<str>>, f32, f32, bool)> = None;
                 let mut failing = false;
                 let mut next = Instant::now();
                 while !stop_bg.load(Ordering::Relaxed) {
@@ -374,16 +432,23 @@ impl HyprCursorTracker {
                                 >= if hit.is_none() { MONITOR_REFRESH_MISS } else { MONITOR_REFRESH };
                             if stale {
                                 monitors_at = Instant::now();
-                                if let Some(m) = hypr_request(&socket, "j/monitors")
+                                if let Some(mut m) = hypr_request(&socket, "j/monitors")
                                     .ok()
                                     .and_then(|r| parse_monitors(&r))
                                 {
+                                    rule.apply(&mut m);
+                                    let d = describe_cursor_outputs(&m);
+                                    if d != described {
+                                        eprintln!("[schorl-native] hyprland cursor outputs: {d}");
+                                        described = d;
+                                    }
                                     monitors = m;
                                     hit = locate(&monitors, x, y);
                                 }
                             }
-                            hit.map_or((None, 0.5, 0.5), |(i, u, v)| {
-                                (Some(Arc::clone(&monitors[i].name)), u, v)
+                            hit.map_or((None, 0.5, 0.5, false), |(i, u, v)| {
+                                let m = &monitors[i];
+                                (Some(Arc::clone(&m.name)), u, v, m.video_cursor)
                             })
                         }
                         None => {
@@ -400,7 +465,7 @@ impl HyprCursorTracker {
                                     socket = p;
                                 }
                             }
-                            (None, 0.5, 0.5)
+                            (None, 0.5, 0.5, false)
                         }
                     };
                     if last.as_ref() != Some(&state) {
@@ -412,6 +477,7 @@ impl HyprCursorTracker {
                                 output: state.0.clone(),
                                 u: state.1,
                                 v: state.2,
+                                video_cursor: state.3,
                                 detected_at,
                             };
                         }
@@ -473,9 +539,11 @@ mod tests {
         "specialWorkspace": {"id": 0, "name": ""},
         "reserved": [0, 0, 0, 0], "scale": 1.25, "transform": 0,
         "focused": true, "dpmsStatus": true, "vrr": false, "disabled": false,
-        "availableModes": ["3840x2160@120.00Hz", "1920x1080@60.00Hz"]
+        "availableModes": ["3840x2160@120.00Hz", "1920x1080@60.00Hz"],
+        "make": "Dell Inc.", "model": "DELL G3223Q", "serial": "72GDFP3"
     },{
-        "id": 1, "name": "SCHORL-RIGHT-20261218T050816Z",
+        "id": 1, "name": "SCHORL-RIGHT-20261218T050816Z", "description": "",
+        "make": "", "model": "", "serial": "",
         "width": 1280, "height": 720, "x": 3072, "y": 0, "scale": 1.00, "transform": 0,
         "disabled": false
     },{
@@ -515,6 +583,35 @@ mod tests {
         assert_eq!((rot[0].w, rot[0].h), (540.0, 960.0));
         assert!(parse_monitors("{}").is_none());
         assert!(parse_monitors("[{\"name\":\"x\"").is_none());
+    }
+
+    #[test]
+    fn headless_outputs_keep_the_cursor_in_video_unless_overridden() {
+        let mut m = parse_monitors(MONITORS).unwrap();
+        let flags = |m: &[MonitorRect]| m.iter().map(|x| x.video_cursor).collect::<Vec<_>>();
+        assert_eq!(
+            flags(&m),
+            [false, true, true],
+            "make/model/serial empty or absent"
+        );
+        assert_eq!(
+            describe_cursor_outputs(&m),
+            "overlay-capable=[HDMI-A-1] video-cursor=[SCHORL-RIGHT-20261218T050816Z,SCHORL-BOTTOM-20261218T050816Z]"
+        );
+        let partial = parse_monitors(
+            r#"[{"name":"P","width":10,"height":10,"x":0,"y":0,"make":"","model":"","serial":"S1"}]"#,
+        )
+        .unwrap();
+        assert!(
+            !partial[0].video_cursor,
+            "any identity field means a real panel"
+        );
+        CursorOutputRule {
+            video: vec!["HDMI-A-1".into(), "SCHORL-BOTTOM-20261218T050816Z".into()],
+            overlay: vec!["SCHORL-RIGHT-20261218T050816Z".into(), "HDMI-A-1".into()],
+        }
+        .apply(&mut m);
+        assert_eq!(flags(&m), [true, false, true], "video wins over overlay");
     }
 
     #[test]
@@ -599,18 +696,27 @@ mod tests {
             sock.display(),
             monitors
                 .iter()
-                .map(|m| format!("{}@{},{} {}x{}", m.name, m.x, m.y, m.w, m.h))
+                .map(|m| format!(
+                    "{}@{},{} {}x{} video_cursor={}",
+                    m.name, m.x, m.y, m.w, m.h, m.video_cursor
+                ))
                 .collect::<Vec<_>>(),
             percentile(&ms, 50.0),
             percentile(&ms, 99.0),
             ms[ms.len() - 1],
         );
-        let tracker = HyprCursorTracker::spawn(sock, DEFAULT_POLL_PERIOD, || {}).unwrap();
+        let tracker = HyprCursorTracker::spawn(
+            sock,
+            DEFAULT_POLL_PERIOD,
+            CursorOutputRule::default(),
+            || {},
+        )
+        .unwrap();
         thread::sleep(Duration::from_millis(300));
         let s = tracker.latest();
         eprintln!(
-            "tracker sample: seq={} output={:?} u={:.4} v={:.4}",
-            s.seq, s.output, s.u, s.v
+            "tracker sample: seq={} output={:?} u={:.4} v={:.4} video_cursor={}",
+            s.seq, s.output, s.u, s.v, s.video_cursor
         );
         assert!(s.seq >= 1 && s.output.is_some());
     }
