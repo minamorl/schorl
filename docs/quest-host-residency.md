@@ -20,6 +20,8 @@ intentional.
 | --- | --- |
 | `deploy/schorl-quest-three.service` | systemd user unit for the streamer. Copied to `~/.config/systemd/user/`. |
 | `deploy/schorl-quest-three-setup.sh` | `ExecStartPre`: waits for Hyprland, creates/configures the headless outputs idempotently, restores `adb reverse` best-effort. Copied to `/home/minamorl/.local/state/schorl/schorl-quest-three-setup.sh`, which is the path the unit references. |
+| `deploy/schorl-quest-adb-reverse.service` | systemd user unit that keeps `adb reverse tcp:27189 tcp:27189` on the Quest while the streamer runs (`WantedBy=`/`PartOf=schorl-quest-three.service`). Copied to `~/.config/systemd/user/`. |
+| `deploy/schorl-quest-adb-reverse.sh` | The loop that unit runs: wait for the Quest, add the reverse if missing, wait for disconnect (re-checking every 10 s). Copied to `/home/minamorl/.local/state/schorl/schorl-quest-adb-reverse.sh`. |
 | `/home/minamorl/.local/state/schorl/schorl-native-current` | Stable symlink to the streamer binary (not in git). Point it at a new build to upgrade; the unit does not change. |
 
 This repository is the source of the declaration; the runtime artifacts
@@ -83,6 +85,62 @@ chmod +x ~/.local/state/schorl/schorl-quest-three-setup.sh
 # 3. Reload and enable (takes effect at the next graphical session / switch-over)
 systemctl --user daemon-reload
 systemctl --user enable schorl-quest-three.service
+
+# 4. The adb reverse keeper (see "Keeping the USB path"): install, enable
+#    (creates schorl-quest-three.service.wants/...), and start it now.
+cp deploy/schorl-quest-adb-reverse.service ~/.config/systemd/user/
+cp deploy/schorl-quest-adb-reverse.sh ~/.local/state/schorl/schorl-quest-adb-reverse.sh
+chmod +x ~/.local/state/schorl/schorl-quest-adb-reverse.sh
+systemctl --user daemon-reload
+systemctl --user enable --now schorl-quest-adb-reverse.service
+```
+
+## Keeping the USB path (adb reverse keeper)
+
+The Quest client tries `127.0.0.1:27189` first (USB, through
+`adb reverse`) and falls back to the LAN address when that fails. The
+reverse lives in the Quest's adbd and the host adb server, so it is lost
+when the Quest reboots, when the cable is re-plugged, or when the host adb
+server restarts. The setup script restores it only once, at streamer
+start; after that, every reverse loss silently moves the headset to
+Wi-Fi. Between 2026-12-19 and 2026-12-21 every connection was Wi-Fi for
+this reason.
+
+`schorl-quest-adb-reverse.service` closes that gap. It runs
+`schorl-quest-adb-reverse.sh`, which loops:
+
+1. `adb -s 2G0YC5ZG5V0BVF wait-for-device`;
+2. if `tcp:27189 tcp:27189` is not in `adb reverse --list`, add it and log
+   `reverse tcp:27189 tcp:27189 applied`;
+3. `adb wait-for-disconnect` with a 10 s timeout, then back to 1. The
+   timeout re-checks a reverse that was removed while the device stayed
+   attached.
+
+Details:
+
+- The script uses the binary of the adb server that is already running.
+  A client whose version differs from the server's kills and restarts the
+  server, which would drop all reverses/forwards and disturb other adb
+  users on the host.
+- `KillMode=process`: if the loop forks a new adb server, stopping or
+  restarting the unit leaves that server alive.
+- `PartOf=`/`WantedBy=schorl-quest-three.service`: it starts and stops
+  with the streamer. Stopping it leaves the last reverse in place, which
+  is harmless.
+
+Check: `journalctl --user -u schorl-quest-adb-reverse.service` and
+`adb -s 2G0YC5ZG5V0BVF reverse --list` (expect
+`UsbFfs tcp:27189 tcp:27189`). On the streamer side, a USB connection
+logs `client connected from 127.0.0.1`; a LAN one logs the Quest's LAN
+address.
+
+Roll back only the keeper:
+
+```sh
+systemctl --user disable --now schorl-quest-adb-reverse.service
+rm ~/.config/systemd/user/schorl-quest-adb-reverse.service \
+   ~/.local/state/schorl/schorl-quest-adb-reverse.sh
+systemctl --user daemon-reload
 ```
 
 ## Switching over from the transient unit
@@ -111,7 +169,7 @@ hyprctl monitors
 
 ```sh
 systemctl --user stop schorl-quest-three.service
-systemctl --user disable schorl-quest-three.service
+systemctl --user disable schorl-quest-adb-reverse.service schorl-quest-three.service
 hyprctl output remove SCHORL-RIGHT
 hyprctl output remove SCHORL-BOTTOM
 ```
@@ -164,9 +222,11 @@ installed yet) restore the reverse by hand:
 "$ADB" -s 2G0YC5ZG5V0BVF reverse tcp:27189 tcp:27189
 ```
 
-Once the residency in this document has been applied, restarting
-`schorl-quest-three.service` also restores it: its setup script runs the
-same serial-addressed reverse when the Quest responds.
+Once the residency in this document has been applied, the reverse keeper
+(`schorl-quest-adb-reverse.service`, see "Keeping the USB path")
+restores it within about 10 s of the Quest coming back, and restarting
+`schorl-quest-three.service` also runs the same serial-addressed reverse
+once from its setup script.
 
 A short copy of just this section also lives on the host at
 `~/.local/state/schorl/quest-logcat/README-capture.md` so it can be read
