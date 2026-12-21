@@ -25,7 +25,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends glslang-tools spirv-tools libxkbcommon-dev
+          sudo apt-get install -y --no-install-recommends ffmpeg glslang-tools spirv-tools libxkbcommon-dev
 
       - name: Check formatting
         run: cargo fmt --all -- --check
