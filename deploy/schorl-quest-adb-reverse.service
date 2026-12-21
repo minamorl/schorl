@@ -1,0 +1,16 @@
+[Unit]
+Description=Schorl Quest: keep adb reverse tcp:27189 across Quest reboots and re-plugs
+PartOf=schorl-quest-three.service
+After=schorl-quest-three.service
+
+[Service]
+Type=simple
+ExecStart=/home/minamorl/.local/state/schorl/schorl-quest-adb-reverse.sh
+Restart=always
+RestartSec=5
+# The adb server this loop may fork must outlive the unit: other adb users
+# on the host share it. Only the loop itself is stopped.
+KillMode=process
+
+[Install]
+WantedBy=schorl-quest-three.service
