@@ -34,6 +34,47 @@ Stream parameters (unchanged from the transient unit): bind
 atlas 3072x1152, target 90 fps, cockpit-right preset, panel width 2.60,
 panel distance 1.55, shader `pure_black_desktop.frag`.
 
+### Center panel at exactly half of 4K (1920x1080)
+
+The center panel is declared as `HDMI-A-1:center:1920x1080`, not
+`2560x1440`. In the packed 3072x1152 atlas the center cell is at most
+2032x1152, so `2560x1440` really meant "as large as the cell": 3840x2160
+was resampled to 2032x1142, a 1.89:1 ratio. The host scaler
+(`BilinearScaleCache` in `native_mirror.rs`) is a 2-tap bilinear with no
+prefilter, so at 1.89:1 it skips source pixels unevenly. One-pixel
+strokes of 4K text vanish or break, and small Japanese text becomes hard
+to read in the headset (owner, 2026-12-21: 「やたら文字が見づらい」).
+
+At exactly 2:1 the same scaler samples every destination pixel halfway
+between two source pixels with 128/128 weights. That is an exact 2x2
+box average: every stroke survives. It costs nothing, because the atlas
+stays 3072x1152 and the center loses only 5.5% of its width.
+
+An offline comparison used a synthetic 3840x2160 text card, the
+scaler's exact fixed-point arithmetic, and libx264 with the host's
+arguments. It was viewed at 2000 px across the panel. Error against
+ideal sampling (1 - SSIM on the text region):
+
+| Center size | How | 1 - SSIM |
+| --- | --- | --- |
+| 2032x1142 | packed atlas 3072x1152, previous | 0.034 |
+| 1920x1080 | packed atlas 3072x1152, exact 2:1 (this) | 0.016 |
+| 2544x1430 | packed atlas 3840x1440 | 0.030 |
+| 2560x1440 | balanced atlas 3840x2160 (2.4x encode pixels) | 0.015 |
+| 3840x2160 | single panel, no host resampling | 0.000 |
+
+Revert: set the center back to `2560x1440` in
+`deploy/schorl-quest-three.service`, re-copy it, `daemon-reload`, and
+restart the unit. The unit as it was before this change is saved on the
+host as
+`~/.local/state/schorl/schorl-quest-three-unit-before-center1080-20261221.txt`.
+
+The side panels are still resampled at about 1.25:1 (SCHORL-RIGHT
+1280x720 to 1024x576, SCHORL-BOTTOM 1280x704 to 1024x560) and have the
+same kind of stroke loss. Either give the scaler a box/area prefilter
+for non-integer ratios, or size those headless outputs at 1:1 with
+their atlas cells.
+
 ### Differences from the transient unit
 
 - Headless output names are fixed: `SCHORL-RIGHT` / `SCHORL-BOTTOM`
