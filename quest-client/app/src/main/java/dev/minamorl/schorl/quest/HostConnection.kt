@@ -90,12 +90,13 @@ class HostConnection(
         ox: Float, oy: Float, oz: Float,
         dx: Float, dy: Float, dz: Float,
         sx: Float, sy: Float,
-        qx: Float, qy: Float, qz: Float, qw: Float
+        qx: Float, qy: Float, qz: Float, qw: Float,
+        poseFlags: Int = 0
     ) {
         if (outbound.remainingCapacity() < 8) return
         enqueue { out ->
             SchorlProtocol.writeControllerState(
-                out, hand, buttons, ox, oy, oz, dx, dy, dz, sx, sy, qx, qy, qz, qw
+                out, hand, buttons, ox, oy, oz, dx, dy, dz, sx, sy, qx, qy, qz, qw, poseFlags
             )
         }
     }

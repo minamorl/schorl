@@ -25,6 +25,13 @@ object SchorlProtocol {
 
     const val VIDEO_FLAG_KEYFRAME = 1
 
+    // OpenXR 1.1 XrSpaceLocationFlagBits encoded in 0x81 payload byte 2 (0 on legacy clients).
+    const val CTRL_POSE_ORIENTATION_VALID = 1 shl 0
+    const val CTRL_POSE_POSITION_VALID = 1 shl 1
+    const val CTRL_POSE_ORIENTATION_TRACKED = 1 shl 2
+    const val CTRL_POSE_POSITION_TRACKED = 1 shl 3
+    const val CTRL_POSE_FLAGS_PRESENT = 1 shl 7
+
     data class VideoFrameMsg(
         val width: Int,
         val height: Int,
@@ -176,12 +183,14 @@ object SchorlProtocol {
         ox: Float, oy: Float, oz: Float,
         dx: Float, dy: Float, dz: Float,
         sx: Float, sy: Float,
-        qx: Float, qy: Float, qz: Float, qw: Float
+        qx: Float, qy: Float, qz: Float, qw: Float,
+        poseFlags: Int = 0
     ) {
         val bb = ByteBuffer.allocate(52).order(ByteOrder.BIG_ENDIAN)
         bb.put(hand.toByte())
         bb.put(buttons.toByte())
-        bb.putShort(0)
+        bb.put((poseFlags and 0xFF).toByte())
+        bb.put(0)
         bb.putFloat(ox); bb.putFloat(oy); bb.putFloat(oz)
         bb.putFloat(dx); bb.putFloat(dy); bb.putFloat(dz)
         bb.putFloat(sx); bb.putFloat(sy)
