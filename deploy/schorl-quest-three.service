@@ -1,0 +1,17 @@
+[Unit]
+Description=Schorl Quest USB+Wi-Fi host three panels, cursor f8d4986 overlay (2026-12-18)
+After=graphical-session.target
+Wants=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/minamorl/repos/.worktrees/schorl/quest-lan-pairing-20261217
+EnvironmentFile=/home/minamorl/.local/state/schorl/lan-tls/schorl-lan.env
+Environment="SCHORL_FFMPEG=/home/minamorl/.nix-profile/bin/ffmpeg" "WAYLAND_DISPLAY=wayland-1" "XDG_RUNTIME_DIR=/run/user/1000" "LD_LIBRARY_PATH=/nix/store/4yrcph5895vdnc8crdzxh9vm51p3wgj3-wayland-1.26.0/lib:/nix/store/2crlnsk5l7xhmig18drssz3n1hfvk3x5-libxkbcommon-1.13.2/lib"
+ExecStartPre=/home/minamorl/.local/state/schorl/schorl-quest-three-setup.sh
+ExecStart=/home/minamorl/.local/state/schorl/schorl-native-current --cursor-mode overlay --bind 192.168.11.10:27189 --lan-interface enp4s0 --encoder x264 --qp 12 --mirror-panel HDMI-A-1:center:2560x1440 --mirror-panel SCHORL-RIGHT:right:1264x710 --mirror-panel SCHORL-BOTTOM:bottom:1280x704 --cockpit-preset cockpit-right --resolution-mode packed-3840x1440 --panel-width 2.60 --panel-distance 1.55 --atlas 3072x1152 --target-fps 90 --shader /home/minamorl/repos/.worktrees/schorl/quest-lan-pairing-20261217/shaders/pure_black_desktop.frag
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
